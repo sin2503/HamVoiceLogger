@@ -4,6 +4,9 @@ faster-whisper
 tkcalendar
 keyring
 
+# macOS only: show Google Maps inside the map tab. Other platforms keep the browser map.
+pyobjc-framework-WebKit; sys_platform == "darwin"
+
 # Optional recognition backends (install only when using them):
 # pywhispercpp
 # useful-moonshine-onnx

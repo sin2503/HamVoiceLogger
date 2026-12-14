@@ -1,0 +1,330 @@
+"""Location lookup keeps names out of the cache and skips repeat network calls."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from log_store import LogStore
+import keyring
+from keyring.backend import KeyringBackend
+from keyring.errors import PasswordDeleteError
+
+from qth_lookup import (
+    QthCache,
+    QthLookupError,
+    QthPin,
+    choose_soumu_location,
+    clear_google_maps_api_key,
+    google_maps_url,
+    load_google_maps_api_key,
+    cached_qth_pins,
+    load_qth_pins,
+    maidenhead_center,
+    place_from_hamqth,
+    render_google_maps_html,
+    render_qth_map_html,
+    save_google_maps_api_key,
+)
+
+
+class MaidenheadTests(unittest.TestCase):
+    def test_four_character_grid_uses_the_square_center(self) -> None:
+        latitude, longitude = maidenhead_center("PM95") or (None, None)
+        self.assertAlmostEqual(latitude or 0, 35.5)
+        self.assertAlmostEqual(longitude or 0, 139.0)
+
+    def test_hamqth_grid_is_a_place_and_the_name_is_ignored(self) -> None:
+        place = place_from_hamqth(
+            {
+                "operator_name": "SECRET NAME",
+                "qth": "世田谷区",
+                "gridsquare": "PM95",
+                "address": "non-public street",
+            }
+        )
+        self.assertEqual(place, ("世田谷区", 35.5, 139.0))
+
+
+class SoumuChoiceTests(unittest.TestCase):
+    def test_exact_callsign_prefers_the_latest_fixed_station(self) -> None:
+        stations = [
+            {
+                "detailInfo": {
+                    "identificationSignals": "JA1RLQ",
+                    "name": "他の局",
+                    "radioEuipmentLocation": "茨城県潮来市",
+                    "movementArea": "移動しない",
+                    "licenseDate": "2024-01-01",
+                    "address": "公開しない番地",
+                }
+            },
+            {
+                "detailInfo": {
+                    "identificationSignals": "JA1RL",
+                    "name": "一般社団法人日本アマチュア無線連盟",
+                    "radioEuipmentLocation": "東京都豊島区",
+                    "movementArea": "移動しない",
+                    "licenseDate": "2023-04-18",
+                    "address": "＊＊＊＊＊",
+                }
+            },
+            {
+                "detailInfo": {
+                    "identificationSignals": "JA1RL",
+                    "name": "一般社団法人日本アマチュア無線連盟",
+                    "radioEuipmentLocation": "茨城県古河市",
+                    "movementArea": "陸上、海上及び上空",
+                    "licenseDate": "2026-10-29",
+                    "address": "＊＊＊＊＊",
+                }
+            },
+            {
+                "detailInfo": {
+                    "identificationSignals": "JA1RL",
+                    "name": "一般社団法人日本アマチュア無線連盟",
+                    "radioEuipmentLocation": "東京都世田谷区",
+                    "movementArea": "移動しない",
+                    "licenseDate": "2026-10-06",
+                    "address": "＊＊＊＊＊",
+                }
+            },
+        ]
+        self.assertEqual(choose_soumu_location(stations, "JA1RL"), "東京都世田谷区")
+
+    def test_street_address_is_not_a_location(self) -> None:
+        stations = [
+            {
+                "detailInfo": {
+                    "identificationSignals": "JA1AAA",
+                    "name": "氏名",
+                    "radioEuipmentLocation": "",
+                    "address": "東京都豊島区巣鴨1-2-3",
+                    "movementArea": "移動しない",
+                    "licenseDate": "2024-01-01",
+                },
+                "listInfo": {"name": "氏名（JA1AAA）", "tdfkCd": ""},
+            }
+        ]
+        self.assertIsNone(choose_soumu_location(stations, "JA1AAA"))
+
+
+class CacheTests(unittest.TestCase):
+    def test_second_load_does_not_call_hamqth_or_soumu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            with cache._connect() as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(qth_cache)")}
+            self.assertNotIn("name", columns)
+            calls = {"hamqth": 0, "soumu": 0}
+
+            def hamqth(callsign: str) -> dict[str, str]:
+                calls["hamqth"] += 1
+                return {
+                    "operator_name": "SECRET NAME",
+                    "qth": "世田谷区",
+                    "gridsquare": "PM95",
+                }
+
+            def soumu(callsign: str) -> str | None:
+                calls["soumu"] += 1
+                return "東京都世田谷区"
+
+            first = load_qth_pins(
+                [("ja1abc", 2)],
+                cache,
+                hamqth_lookup=hamqth,
+                fetch_soumu=soumu,
+                geocode=lambda place: (_ for _ in ()).throw(AssertionError(place)),
+                pause_seconds=0,
+            )
+            second = load_qth_pins(
+                [("JA1ABC", 2)],
+                cache,
+                hamqth_lookup=hamqth,
+                fetch_soumu=soumu,
+                pause_seconds=0,
+            )
+            self.assertEqual(calls, {"hamqth": 1, "soumu": 0})
+            self.assertEqual(second.cached, 1)
+            self.assertEqual(second.hamqth_calls, 0)
+            self.assertEqual(second.soumu_calls, 0)
+            self.assertEqual(first.pins[0].location, "世田谷区")
+            blob = (Path(tmp) / "qth_cache.sqlite3").read_bytes()
+            self.assertNotIn("SECRET".encode(), blob)
+
+    def test_hamqth_without_a_place_uses_soumu_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            calls = {"soumu": 0}
+
+            def soumu(callsign: str) -> str | None:
+                calls["soumu"] += 1
+                if callsign == "JA1ABC":
+                    return "東京都世田谷区"
+                return None
+
+            result = load_qth_pins(
+                [("JA1ABC", 1), ("JH1NONE", 1)],
+                cache,
+                hamqth_lookup=lambda callsign: {"operator_name": "SECRET", "qth": ""},
+                fetch_soumu=soumu,
+                geocode=lambda place: (35.6, 139.6),
+                pause_seconds=0,
+            )
+            again = load_qth_pins(
+                [("JA1ABC", 1), ("JH1NONE", 1)],
+                cache,
+                hamqth_lookup=lambda callsign: (_ for _ in ()).throw(AssertionError(callsign)),
+                fetch_soumu=lambda callsign: (_ for _ in ()).throw(AssertionError(callsign)),
+                pause_seconds=0,
+            )
+            self.assertEqual(calls["soumu"], 2)
+            self.assertEqual(again.soumu_calls, 0)
+            self.assertEqual(again.missing, 1)
+            located = [pin.location for pin in result.pins if pin.found]
+            self.assertEqual(located, ["東京都世田谷区"])
+            blob = (Path(tmp) / "qth_cache.sqlite3").read_bytes()
+            self.assertNotIn("SECRET".encode(), blob)
+
+    def test_soumu_error_is_not_cached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            calls = {"soumu": 0}
+
+            def soumu(callsign: str) -> str | None:
+                calls["soumu"] += 1
+                if calls["soumu"] == 1:
+                    raise QthLookupError("down")
+                return "東京都豊島区"
+
+            load_qth_pins(
+                [("JA1AAA", 1)],
+                cache,
+                fetch_soumu=soumu,
+                pause_seconds=0,
+            )
+            second = load_qth_pins(
+                [("JA1AAA", 1)],
+                cache,
+                fetch_soumu=soumu,
+                geocode=lambda place: (35.7, 139.7),
+                pause_seconds=0,
+            )
+            self.assertEqual(calls["soumu"], 2)
+            self.assertEqual(second.pins[0].location, "東京都豊島区")
+
+    def test_cached_pins_skip_callsigns_that_were_never_fetched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            cache.put(QthPin("JA1ABC", "東京都世田谷区", 35.6, 139.6, "soumu"))
+            cache.put(QthPin("JH1NONE", "", None, None, "none"))
+            pins, pending = cached_qth_pins(
+                [("JA1ABC", 2), ("JH1NONE", 1), ("JA1NEW", 4)],
+                cache,
+            )
+            self.assertEqual([pin.callsign for pin in pins], ["JA1ABC"])
+            self.assertEqual(pins[0].qso_count, 2)
+            self.assertEqual(pending, 1)
+
+    def test_expired_miss_is_looked_up_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            then = datetime.now().astimezone() - timedelta(days=20)
+            cache.put(
+                QthPin("JA1OLD", "", None, None, "none"),
+                now=then,
+            )
+            calls = {"soumu": 0}
+
+            def soumu(callsign: str) -> str | None:
+                calls["soumu"] += 1
+                return "千葉県船橋市"
+
+            load_qth_pins(
+                [("JA1OLD", 1)],
+                cache,
+                fetch_soumu=soumu,
+                geocode=lambda place: (35.7, 140.0),
+                pause_seconds=0,
+            )
+            self.assertEqual(calls["soumu"], 1)
+
+
+class _MemoryKeyring(KeyringBackend):
+    priority = 1
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.data: dict[tuple[str, str], str] = {}
+
+    @property
+    def name(self) -> str:
+        return "memory"
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.data.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.data[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        if (service, username) not in self.data:
+            raise PasswordDeleteError("missing")
+        del self.data[(service, username)]
+
+
+class GoogleMapsKeyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.previous = keyring.get_keyring()
+        keyring.set_keyring(_MemoryKeyring())
+
+    def tearDown(self) -> None:
+        keyring.set_keyring(self.previous)
+
+    def test_key_roundtrip_does_not_use_the_log_database(self) -> None:
+        save_google_maps_api_key("AIzaTestKey123456")
+        self.assertEqual(load_google_maps_api_key(), "AIzaTestKey123456")
+        clear_google_maps_api_key()
+        self.assertEqual(load_google_maps_api_key(), "")
+
+    def test_blank_key_is_rejected(self) -> None:
+        with self.assertRaises(QthLookupError):
+            save_google_maps_api_key("   ")
+
+
+class MapPageTests(unittest.TestCase):
+    def test_page_links_to_google_maps_without_a_name(self) -> None:
+        pin = QthPin("JA1ABC", "東京都世田谷区", 35.6, 139.6, "soumu", 3)
+        html = render_qth_map_html([pin])
+        self.assertIn(google_maps_url(pin).replace("&", "&amp;"), html)
+        self.assertIn("JA1ABC", html)
+        self.assertNotIn("SECRET NAME", html)
+        self.assertIn("東京都世田谷区", html)
+
+    def test_in_app_map_uses_the_key_and_drops_markup(self) -> None:
+        pin = QthPin("JA1ABC", "東京都<世田谷区>", 35.6, 139.6, "soumu", 1)
+        html = render_google_maps_html([pin], "AIzaTestKey123")
+        self.assertIn("maps.googleapis.com/maps/api/js?key=AIzaTestKey123", html)
+        self.assertIn("JA1ABC", html)
+        self.assertNotIn("<世田谷区>", html)
+        self.assertNotIn("SECRET", html)
+
+
+class LogCallsignTests(unittest.TestCase):
+    def test_list_callsigns_counts_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            first = store.start_qso()
+            store.end_qso(first, "JA1ABC", "145.000", "FM", "")
+            second = store.start_qso()
+            store.end_qso(second, "JA1ABC", "433.000", "FM", "")
+            third = store.start_qso()
+            store.end_qso(third, "JH1XYZ", "145.000", "FM", "")
+            self.assertEqual(store.list_callsigns(), [("JA1ABC", 2), ("JH1XYZ", 1)])
+
+
+if __name__ == "__main__":
+    unittest.main()

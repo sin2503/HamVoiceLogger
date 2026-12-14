@@ -7,6 +7,7 @@ import math
 import queue
 import sys
 import threading
+import webbrowser
 import tkinter as tk
 import tkinter.font as tkfont
 import unicodedata
@@ -76,6 +77,21 @@ from callbook import (
     save_hamqth_credentials,
 )
 from callsign_extractor import extract_callsigns, partially_decode_phonetics
+from map_view import EmbeddedMap
+from qth_lookup import (
+    QthCache,
+    QthLoadResult,
+    QthLookupError,
+    QthPin,
+    clear_google_maps_api_key,
+    cached_qth_pins,
+    google_maps_url,
+    load_google_maps_api_key,
+    load_qth_pins,
+    render_google_maps_html,
+    save_google_maps_api_key,
+    write_qth_map,
+)
 from decoder import (
     ModelManagerError,
     SpeechDecoder,
@@ -795,6 +811,21 @@ class ClockTimePicker(tk.Toplevel):
         self.destroy()
 
 
+_GOOGLE_MAPS_KEY_HELP = """\
+Googleマップを「地図」タブの中に出すためのキーです。
+
+1. Googleアカウントで Google Cloud Console を開きます。
+2. プロジェクトを作ります。
+3. 請求先アカウントをそのプロジェクトにリンクします。地図の表示は月10,000回まで料金がかかりません。無料枠を使う場合でも、カードの登録は必要です。
+4. 「APIとサービス」→「ライブラリ」で Maps JavaScript API を有効にします。交信のピンをまとめて出すのはこのAPIです。
+5. 「APIとサービス」→「認証情報」→「認証情報を作成」→「APIキー」でキーを作ります。
+6. キーの制限は「APIの制限」で Maps JavaScript API だけにします。HTTPリファラ（ウェブサイト）の制限は付けません。このアプリは地図を手元の画面に出すので、ウェブサイト制限があると表示できません。
+7. 作ったキーを設定欄に貼って「保存」します。キーはOSの資格情報ストアに入り、QSOログには書きません。
+
+キーを保存すると、「地図」タブの右側にGoogleマップが出ます。「QTH読み込み」のあと、所在地が分かった局にピンが付きます。ピンを押すとコールサインと所在地だけが出ます。氏名は出しません。
+"""
+
+
 class VoiceLoggerApp:
     def __init__(
         self,
@@ -812,6 +843,10 @@ class VoiceLoggerApp:
             beam_size if beam_size is not None else self.settings.beam_size
         )
         self.store = LogStore()
+        self.qth_cache = QthCache()
+        self._qth_pins: list[QthPin] = []
+        self._qth_loading = False
+        self._embedded_map_key: tuple[object, ...] | None = None
         self.active_qso_id: int | None = None
         self.editing_qso_id: int | None = None
         self._editing_ended_at: str | None = None
@@ -1181,12 +1216,15 @@ class VoiceLoggerApp:
         self.notebook.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 18))
         self.monitor_tab = ttk.Frame(self.notebook, padding=14)
         self.history_tab = ttk.Frame(self.notebook, padding=14)
+        self.map_tab = ttk.Frame(self.notebook, padding=14)
         self.candidates_tab = ttk.Frame(self.notebook, padding=14)
         self.notebook.add(self.monitor_tab, text="認識・QSO")
         self.notebook.add(self.history_tab, text="QSO履歴")
+        self.notebook.add(self.map_tab, text="地図")
         self.notebook.add(self.candidates_tab, text="確認済み候補")
         self._build_monitor_tab()
         self._build_history_tab()
+        self._build_map_tab()
         self._build_candidates_tab()
 
     def _build_monitor_tab(self) -> None:
@@ -2036,16 +2074,19 @@ class VoiceLoggerApp:
         preset_tab = ttk.Frame(notebook, padding=12)
         suppress_tab = ttk.Frame(notebook, padding=12)
         wsjtx_tab = ttk.Frame(notebook, padding=12)
+        maps_tab = ttk.Frame(notebook, padding=12)
         notebook.add(model_tab, text="認識モデル")
         notebook.add(callbook_tab, text="HamQTH")
         notebook.add(preset_tab, text="QSOプリセット")
         notebook.add(suppress_tab, text="除外語句")
         notebook.add(wsjtx_tab, text="WSJT-X")
+        notebook.add(maps_tab, text="Googleマップ")
         self._build_model_settings_tab(model_tab, window)
         self._build_callbook_settings_tab(callbook_tab, window)
         self._build_preset_settings_tab(preset_tab, window)
         self._build_suppression_settings_tab(suppress_tab)
         self._build_wsjtx_settings_tab(wsjtx_tab, window)
+        self._build_google_maps_settings_tab(maps_tab, window)
         window.grab_set()
 
     def _close_settings(self) -> None:
@@ -2544,6 +2585,125 @@ class VoiceLoggerApp:
             style="Accent.TButton",
             command=save,
         ).pack(side="right", padx=(0, 8))
+
+    def _build_google_maps_settings_tab(self, tab: ttk.Frame, window: tk.Toplevel) -> None:
+        tab.columnconfigure(1, weight=1)
+        status_var = tk.StringVar(value=self._google_maps_key_status())
+        key_var = tk.StringVar()
+        ttk.Label(tab, text="APIキー").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 6))
+        ttk.Entry(tab, textvariable=key_var, show="•", width=42).grid(
+            row=0, column=1, sticky="ew", pady=(0, 6)
+        )
+        ttk.Label(tab, textvariable=status_var, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 6)
+        )
+        ttk.Label(
+            tab,
+            text=(
+                "Maps JavaScript API のキーです。OSの資格情報ストアに保存し、"
+                "QSOログや設定ファイルには書きません。保存すると「地図」タブの中に表示します。"
+                "月10,000回の表示までは料金はかかりません。請求先のカード登録は必要です。"
+            ),
+            style="Muted.TLabel",
+            wraplength=460,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+
+        actions = ttk.Frame(tab)
+        actions.grid(row=3, column=0, columnspan=2, sticky="ew")
+        ttk.Button(actions, text="閉じる", command=self._close_settings).pack(side="right")
+
+        def save() -> None:
+            try:
+                save_google_maps_api_key(key_var.get())
+            except QthLookupError as exc:
+                messagebox.showerror("Googleマップ", str(exc), parent=window)
+                return
+            key_var.set("")
+            status_var.set(self._google_maps_key_status())
+            self._embedded_map_key = None
+            self._refresh_embedded_map()
+            messagebox.showinfo(
+                "Googleマップ",
+                "APIキーを保存しました。地図タブに表示します。",
+                parent=window,
+            )
+
+        def clear() -> None:
+            try:
+                clear_google_maps_api_key()
+            except QthLookupError as exc:
+                messagebox.showerror("Googleマップ", str(exc), parent=window)
+                return
+            key_var.set("")
+            status_var.set(self._google_maps_key_status())
+            self._embedded_map_key = None
+            self._refresh_embedded_map()
+
+        ttk.Button(actions, text="削除", command=clear).pack(side="left")
+        ttk.Button(actions, text="取得方法", command=lambda: self._show_google_maps_key_help(window)).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(actions, text="保存", style="Accent.TButton", command=save).pack(
+            side="right", padx=(0, 8)
+        )
+
+    def _google_maps_key_status(self) -> str:
+        try:
+            key = load_google_maps_api_key()
+        except QthLookupError as exc:
+            return str(exc)
+        if not key:
+            return "未設定"
+        return f"保存済み（末尾 {key[-4:]}）"
+
+    def _show_google_maps_key_help(self, settings: tk.Toplevel) -> None:
+        settings.grab_release()
+        help_window = tk.Toplevel(settings)
+        help_window.title("Googleマップ APIキーの取得")
+        help_window.transient(settings)
+        help_window.minsize(520, 460)
+        help_window.columnconfigure(0, weight=1)
+        help_window.rowconfigure(0, weight=1)
+        text = tk.Text(
+            help_window,
+            wrap="word",
+            padx=16,
+            pady=12,
+            relief="flat",
+            background="#f7faf8",
+            foreground="#20332d",
+            height=22,
+        )
+        text.grid(row=0, column=0, sticky="nsew")
+        text.insert("1.0", _GOOGLE_MAPS_KEY_HELP)
+        text.configure(state="disabled")
+        actions = ttk.Frame(help_window, padding=(12, 0, 12, 12))
+        actions.grid(row=1, column=0, sticky="ew")
+
+        def open_url(url: str) -> None:
+            webbrowser.open(url)
+
+        def close() -> None:
+            help_window.destroy()
+            if settings.winfo_exists():
+                settings.grab_set()
+
+        ttk.Button(
+            actions,
+            text="Maps JavaScript APIを開く",
+            command=lambda: open_url(
+                "https://console.cloud.google.com/apis/library/maps-backend.googleapis.com"
+            ),
+        ).pack(side="left")
+        ttk.Button(
+            actions,
+            text="認証情報を開く",
+            command=lambda: open_url("https://console.cloud.google.com/apis/credentials"),
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="閉じる", command=close).pack(side="right")
+        help_window.protocol("WM_DELETE_WINDOW", close)
+        help_window.grab_set()
 
     def _build_wsjtx_settings_tab(self, tab: ttk.Frame, window: tk.Toplevel) -> None:
         tab.columnconfigure(1, weight=1)
@@ -3447,6 +3607,233 @@ class VoiceLoggerApp:
                 monitor.threshold = rms
         self._paint_input_level()
 
+    def _build_map_tab(self) -> None:
+        tab = self.map_tab
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(3, weight=1)
+        bar = ttk.Frame(tab)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.qth_load_button = ttk.Button(
+            bar, text="QTH読み込み", command=self._load_qth_map
+        )
+        self.qth_load_button.pack(side="left")
+        ttk.Button(bar, text="ピン地図を開く", command=self._open_qth_map).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(
+            bar, text="Googleマップ", command=self._open_selected_qth_in_google_maps
+        ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            tab,
+            text=(
+                "HamQTHのグリッドかQTHを優先します。取れない局だけ、"
+                "総務省のWeb-APIで市区町村を取得します。名前は保存せず、"
+                "取得済みのコールサインはキャッシュから使います。QSOログは書き換えません。"
+                "APIキーを保存すると、右にGoogleマップを表示します。"
+            ),
+            style="Muted.TLabel",
+            wraplength=860,
+            justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.qth_status_var = tk.StringVar(value="未取得")
+        ttk.Label(tab, textvariable=self.qth_status_var, style="Muted.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(0, 6)
+        )
+        body = ttk.Panedwindow(tab, orient=tk.HORIZONTAL)
+        body.grid(row=3, column=0, columnspan=2, sticky="nsew")
+        list_wrap = ttk.Frame(body)
+        map_wrap = ttk.Frame(body)
+        body.add(list_wrap, weight=1)
+        body.add(map_wrap, weight=3)
+        list_wrap.columnconfigure(0, weight=1)
+        list_wrap.rowconfigure(0, weight=1)
+        map_wrap.columnconfigure(0, weight=1)
+        map_wrap.rowconfigure(0, weight=1)
+        columns = ("callsign", "location", "source", "count")
+        self.qth_tree = ttk.Treeview(
+            list_wrap, columns=columns, show="headings", selectmode="browse"
+        )
+        headings = {
+            "callsign": "コールサイン",
+            "location": "所在地",
+            "source": "取得元",
+            "count": "件数",
+        }
+        widths = {"callsign": 140, "location": 280, "source": 90, "count": 70}
+        for column in columns:
+            self.qth_tree.heading(column, text=headings[column])
+            anchor = "e" if column == "count" else "w"
+            self.qth_tree.column(
+                column, width=widths[column], minwidth=24, stretch=False, anchor=anchor
+            )
+        self.qth_tree.grid(row=0, column=0, sticky="nsew")
+        self.qth_tree.bind("<Double-1>", self._open_qth_tree_in_google_maps)
+        scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=self.qth_tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.qth_tree.configure(yscrollcommand=scroll.set)
+        self.map_host = tk.Frame(map_wrap, background="#e7eeea")
+        self.map_host.grid(row=0, column=0, sticky="nsew")
+        self.map_note_var = tk.StringVar(
+            value="設定の「Googleマップ」にAPIキーを保存すると、ここに地図を表示します。"
+        )
+        ttk.Label(
+            self.map_host,
+            textvariable=self.map_note_var,
+            style="Muted.TLabel",
+            wraplength=360,
+            justify="left",
+        ).pack(anchor="nw", padx=16, pady=16)
+        self.embedded_map = EmbeddedMap(self.map_host, self.root)
+        self._show_saved_qth_pins()
+
+    def _load_qth_map(self) -> None:
+        if self._qth_loading:
+            return
+        self._qth_loading = True
+        self.qth_load_button.configure(state="disabled")
+        self.qth_status_var.set("所在地を読み込んでいます")
+        threading.Thread(target=self._perform_qth_load, daemon=True).start()
+
+    def _qth_hamqth_lookup(self):
+        try:
+            username, password = load_hamqth_credentials()
+        except CallbookError:
+            return None
+        if self.hamqth_client is None:
+            self.hamqth_client = HamQTHClient(username, password)
+        client = self.hamqth_client
+
+        def lookup(callsign: str) -> dict[str, str]:
+            return client.lookup(callsign)
+
+        return lookup
+
+    def _perform_qth_load(self) -> None:
+        try:
+            result = load_qth_pins(
+                self.store.list_callsigns(),
+                self.qth_cache,
+                hamqth_lookup=self._qth_hamqth_lookup(),
+                on_progress=lambda done, total, callsign: self.events.put(
+                    ("qth_progress", (done, total, callsign))
+                ),
+            )
+            self.events.put(("qth_result", result))
+        except Exception as exc:
+            self.events.put(("qth_error", str(exc)))
+
+    def _fill_qth_tree(self, pins: list[QthPin]) -> None:
+        self._qth_pins = pins
+        children = self.qth_tree.get_children()
+        if children:
+            self.qth_tree.delete(*children)
+        for pin in pins:
+            source = "HamQTH" if pin.source == "hamqth" else "総務省"
+            self.qth_tree.insert(
+                "",
+                "end",
+                iid=pin.callsign,
+                values=(pin.callsign, pin.location, source, pin.qso_count),
+            )
+
+    def _show_saved_qth_pins(self) -> None:
+        pins, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
+        self._fill_qth_tree(pins)
+        if pending:
+            self.qth_status_var.set(
+                f"所在地 {len(pins)}件（保存済み）。未取得 {pending}件は「QTH読み込み」"
+            )
+        elif pins:
+            self.qth_status_var.set(f"所在地 {len(pins)}件（保存済み）")
+        else:
+            self.qth_status_var.set("保存済みの所在地はありません。「QTH読み込み」で取得します")
+        self._refresh_embedded_map()
+
+    def _show_qth_result(self, result: QthLoadResult) -> None:
+        self._qth_loading = False
+        self.qth_load_button.configure(state="normal")
+        self._fill_qth_tree([pin for pin in result.pins if pin.found])
+        self.qth_status_var.set(
+            f"所在地 {len(self._qth_pins)}件"
+            f"（キャッシュ {result.cached}、HamQTH {result.hamqth_calls}、"
+            f"総務省 {result.soumu_calls}、見つからず {result.missing}）"
+        )
+        if result.errors:
+            preview = "、".join(result.errors[:8])
+            messagebox.showwarning(
+                "QTH読み込み",
+                f"{len(result.errors)}件は通信に失敗したため、次回もう一度取りにいきます。\n{preview}",
+                parent=self.root,
+            )
+        self._refresh_embedded_map()
+
+    def _refresh_embedded_map(self) -> None:
+        try:
+            key = load_google_maps_api_key()
+        except QthLookupError as exc:
+            self.map_note_var.set(str(exc))
+            self.embedded_map.load_html("")
+            return
+        signature = (
+            key,
+            tuple(
+                (pin.callsign, pin.location, pin.latitude, pin.longitude)
+                for pin in self._qth_pins
+            ),
+        )
+        if not key:
+            self._embedded_map_key = None
+            self.map_note_var.set(
+                "設定の「Googleマップ」にAPIキーを保存すると、ここに地図を表示します。"
+            )
+            self.embedded_map.load_html("")
+            return
+        if not self.embedded_map.available:
+            self.map_note_var.set(self.embedded_map.reason)
+            return
+        self.map_note_var.set("")
+        if signature == self._embedded_map_key:
+            return
+        self._embedded_map_key = signature
+        self.embedded_map.load_html(render_google_maps_html(self._qth_pins, key))
+
+    def _selected_qth_pin(self) -> QthPin | None:
+        selected = self.qth_tree.selection()
+        if not selected:
+            return None
+        callsign = selected[0]
+        for pin in self._qth_pins:
+            if pin.callsign == callsign:
+                return pin
+        return None
+
+    def _open_qth_map(self) -> None:
+        if not self._qth_pins:
+            messagebox.showinfo(
+                "地図",
+                "先に「QTH読み込み」で所在地を取得してください。",
+                parent=self.root,
+            )
+            return
+        path = write_qth_map(self._qth_pins)
+        webbrowser.open(path.as_uri())
+
+    def _open_selected_qth_in_google_maps(self) -> None:
+        pin = self._selected_qth_pin()
+        if pin is None:
+            messagebox.showinfo("Googleマップ", "一覧から局を選んでください。", parent=self.root)
+            return
+        webbrowser.open(google_maps_url(pin))
+
+    def _open_qth_tree_in_google_maps(self, event: tk.Event) -> None:
+        if self.qth_tree.identify_region(event.x, event.y) in {"heading", "separator"}:
+            return
+        iid = self.qth_tree.identify_row(event.y)
+        if not iid:
+            return
+        self.qth_tree.selection_set(iid)
+        self._open_selected_qth_in_google_maps()
+
     def _poll_events(self) -> None:
         if self._poll_busy:
             self.root.after(100, self._poll_events)
@@ -3504,6 +3891,16 @@ class VoiceLoggerApp:
                             self.root.after_idle(
                                 lambda msg=text: self._show_wsjtx_bind_error(msg)
                             )
+                    elif event == "qth_progress":
+                        done, total, callsign = payload
+                        self.qth_status_var.set(f"照会中 {done}/{total} {callsign}")
+                    elif event == "qth_result":
+                        self._show_qth_result(payload)
+                    elif event == "qth_error":
+                        self._qth_loading = False
+                        self.qth_load_button.configure(state="normal")
+                        self.qth_status_var.set("所在地を取得できませんでした")
+                        messagebox.showerror("QTH読み込み", str(payload), parent=self.root)
                     elif event == "level":
                         level_update = True
                         if payload is None:

@@ -624,6 +624,18 @@ class LogStore:
             return ordered
         return ordered[:limit]
 
+    def list_callsigns(self) -> list[tuple[str, int]]:
+        """Return each logged callsign and how many QSO rows use it."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT callsign, COUNT(*) AS n
+                   FROM qso_logs
+                   WHERE TRIM(callsign) != ''
+                   GROUP BY callsign
+                   ORDER BY callsign"""
+            ).fetchall()
+        return [(str(row["callsign"]), int(row["n"])) for row in rows]
+
     def started_at_values(
         self,
         query: str = "",
