@@ -69,6 +69,14 @@ from app_settings import (
     save_settings,
     transcript_is_suppressed,
 )
+from municipalities import (
+    distance_km,
+    find_municipality,
+    format_distance,
+    municipalities_in,
+    prefectures,
+    sort_by_distance,
+)
 from callbook import (
     CallbookError,
     HamQTHClient,
@@ -85,8 +93,10 @@ from qth_lookup import (
     QthPin,
     clear_google_maps_api_key,
     cached_qth_pins,
+    clear_range_script,
     google_maps_url,
     load_google_maps_api_key,
+    range_circle_script,
     load_qth_pins,
     render_google_maps_html,
     save_google_maps_api_key,
@@ -845,6 +855,7 @@ class VoiceLoggerApp:
         self.store = LogStore()
         self.qth_cache = QthCache()
         self._qth_pins: list[QthPin] = []
+        self._qth_distance_nearest_first: bool | None = None
         self._qth_loading = False
         self._embedded_map_key: tuple[object, ...] | None = None
         self.active_qso_id: int | None = None
@@ -2062,7 +2073,7 @@ class VoiceLoggerApp:
         self._settings_window = window
         window.title("設定")
         window.transient(self.root)
-        window.minsize(520, 420)
+        window.minsize(520, 560)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
         window.protocol("WM_DELETE_WINDOW", self._close_settings)
@@ -2609,8 +2620,101 @@ class VoiceLoggerApp:
             justify="left",
         ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
+        ttk.Separator(tab, orient="horizontal").grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10)
+        )
+        ttk.Label(tab, text="自分のQTH").grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(
+            tab,
+            text="都道府県を選ぶと、その市区町村から選べます。地図一覧の距離は、この地点の代表点からです。",
+            style="Muted.TLabel",
+            wraplength=460,
+            justify="left",
+        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        saved_place = find_municipality(
+            self.settings.my_qth_pref, self.settings.my_qth_city
+        )
+        pref_var = tk.StringVar(value=saved_place.pref if saved_place else "")
+        city_var = tk.StringVar(value=saved_place.name if saved_place else "")
+        qth_status_var = tk.StringVar(
+            value=saved_place.label if saved_place else "未設定"
+        )
+        ttk.Label(tab, text="都道府県").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=(0, 6))
+        pref_box = ttk.Combobox(
+            tab,
+            textvariable=pref_var,
+            values=prefectures(),
+            state="readonly",
+            width=24,
+        )
+        pref_box.grid(row=6, column=1, sticky="w", pady=(0, 6))
+        ttk.Label(tab, text="市区町村").grid(row=7, column=0, sticky="w", padx=(0, 8), pady=(0, 6))
+        city_box = ttk.Combobox(
+            tab,
+            textvariable=city_var,
+            state="readonly",
+            width=24,
+        )
+        city_box.grid(row=7, column=1, sticky="w", pady=(0, 6))
+        ttk.Label(tab, textvariable=qth_status_var, style="Muted.TLabel").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        def refill_cities(_event: object | None = None) -> None:
+            names = [item.name for item in municipalities_in(pref_var.get())]
+            city_box.configure(values=names)
+            if city_var.get() not in names:
+                city_var.set("")
+
+        def save_my_qth() -> None:
+            place = find_municipality(pref_var.get(), city_var.get())
+            if place is None:
+                messagebox.showerror(
+                    "自分のQTH",
+                    "都道府県と市区町村を選んでください。",
+                    parent=window,
+                )
+                return
+            self.settings.my_qth_pref = place.pref
+            self.settings.my_qth_city = place.name
+            self.settings.my_qth_latitude = place.latitude
+            self.settings.my_qth_longitude = place.longitude
+            save_settings(self.settings)
+            qth_status_var.set(place.label)
+            if hasattr(self, "qth_tree"):
+                self._fill_qth_tree(self._qth_pins)
+            messagebox.showinfo(
+                "自分のQTH",
+                f"{place.label} を保存しました。地図一覧に距離を出します。",
+                parent=window,
+            )
+
+        def clear_my_qth() -> None:
+            pref_var.set("")
+            city_var.set("")
+            city_box.configure(values=[])
+            self.settings.my_qth_pref = ""
+            self.settings.my_qth_city = ""
+            self.settings.my_qth_latitude = None
+            self.settings.my_qth_longitude = None
+            save_settings(self.settings)
+            qth_status_var.set("未設定")
+            if hasattr(self, "qth_tree"):
+                self._fill_qth_tree(self._qth_pins)
+
+        pref_box.bind("<<ComboboxSelected>>", refill_cities)
+        refill_cities()
+        if saved_place is not None:
+            city_var.set(saved_place.name)
+        qth_actions = ttk.Frame(tab)
+        qth_actions.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        ttk.Button(qth_actions, text="解除", command=clear_my_qth).pack(side="left")
+        ttk.Button(qth_actions, text="QTHを保存", style="Accent.TButton", command=save_my_qth).pack(
+            side="left", padx=(8, 0)
+        )
+
         actions = ttk.Frame(tab)
-        actions.grid(row=3, column=0, columnspan=2, sticky="ew")
+        actions.grid(row=10, column=0, columnspan=2, sticky="ew")
         ttk.Button(actions, text="閉じる", command=self._close_settings).pack(side="right")
 
         def save() -> None:
@@ -3628,7 +3732,8 @@ class VoiceLoggerApp:
             text=(
                 "HamQTHのグリッドかQTHを優先します。取れない局だけ、"
                 "総務省のWeb-APIで市区町村を取得します。名前は保存せず、"
-                "取得済みのコールサインはキャッシュから使います。QSOログは書き換えません。"
+                "取得済みのコールサインはキャッシュから使います。"
+                "設定の自分のQTHから、所在地までの距離を一覧に出します。"
                 "APIキーを保存すると、右にGoogleマップを表示します。"
             ),
             style="Muted.TLabel",
@@ -3649,24 +3754,39 @@ class VoiceLoggerApp:
         list_wrap.rowconfigure(0, weight=1)
         map_wrap.columnconfigure(0, weight=1)
         map_wrap.rowconfigure(0, weight=1)
-        columns = ("callsign", "location", "source", "count")
+        columns = ("callsign", "location", "distance", "source", "count")
         self.qth_tree = ttk.Treeview(
             list_wrap, columns=columns, show="headings", selectmode="browse"
         )
         headings = {
             "callsign": "コールサイン",
             "location": "所在地",
+            "distance": "距離",
             "source": "取得元",
             "count": "件数",
         }
-        widths = {"callsign": 140, "location": 280, "source": 90, "count": 70}
+        widths = {
+            "callsign": 140,
+            "location": 220,
+            "distance": 80,
+            "source": 90,
+            "count": 70,
+        }
         for column in columns:
-            self.qth_tree.heading(column, text=headings[column])
-            anchor = "e" if column == "count" else "w"
+            if column == "distance":
+                self.qth_tree.heading(
+                    column,
+                    text=headings[column],
+                    command=self._toggle_qth_distance_sort,
+                )
+            else:
+                self.qth_tree.heading(column, text=headings[column])
+            anchor = "e" if column in {"distance", "count"} else "w"
             self.qth_tree.column(
                 column, width=widths[column], minwidth=24, stretch=False, anchor=anchor
             )
         self.qth_tree.grid(row=0, column=0, sticky="nsew")
+        self.qth_tree.bind("<<TreeviewSelect>>", self._show_selected_qth_range)
         self.qth_tree.bind("<Double-1>", self._open_qth_tree_in_google_maps)
         scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=self.qth_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -3736,19 +3856,73 @@ class VoiceLoggerApp:
         }
         return self.store.fill_empty_qth(locations, skip_ids=skip_ids)
 
+    def _toggle_qth_distance_sort(self) -> None:
+        self._qth_distance_nearest_first = self._qth_distance_nearest_first is not True
+        self._paint_qth_tree()
+
     def _fill_qth_tree(self, pins: list[QthPin]) -> None:
-        self._qth_pins = pins
+        self._qth_pins = list(pins)
+        self._paint_qth_tree()
+
+    def _paint_qth_tree(self) -> None:
+        nearest_first = self._qth_distance_nearest_first
+        ordered = self._qth_pins
+        if nearest_first is not None:
+            ordered = sort_by_distance(
+                ordered, self._qth_distance_km, nearest_first=nearest_first
+            )
+        if nearest_first is True:
+            distance_heading = "距離 ↑"
+        elif nearest_first is False:
+            distance_heading = "距離 ↓"
+        else:
+            distance_heading = "距離"
+        self.qth_tree.heading("distance", text=distance_heading)
+        selected = self.qth_tree.selection()
         children = self.qth_tree.get_children()
         if children:
             self.qth_tree.delete(*children)
-        for pin in pins:
+        for pin in ordered:
             source = "HamQTH" if pin.source == "hamqth" else "総務省"
             self.qth_tree.insert(
                 "",
                 "end",
                 iid=pin.callsign,
-                values=(pin.callsign, pin.location, source, pin.qso_count),
+                values=(
+                    pin.callsign,
+                    pin.location,
+                    self._qth_distance_label(pin),
+                    source,
+                    pin.qso_count,
+                ),
             )
+        if selected and self.qth_tree.exists(selected[0]):
+            self.qth_tree.selection_set(selected[0])
+            self.qth_tree.see(selected[0])
+
+    def _qth_distance_km(self, pin: QthPin) -> float | None:
+        if pin.latitude is None or pin.longitude is None:
+            return None
+        home = self._my_qth_point()
+        if home is None:
+            return None
+        return distance_km(home[0], home[1], pin.latitude, pin.longitude)
+
+    def _qth_distance_label(self, pin: QthPin) -> str:
+        kilometers = self._qth_distance_km(pin)
+        if kilometers is None:
+            return ""
+        return format_distance(kilometers)
+
+    def _my_qth_point(self) -> tuple[float, float] | None:
+        latitude = self.settings.my_qth_latitude
+        longitude = self.settings.my_qth_longitude
+        if latitude is not None and longitude is not None:
+            return latitude, longitude
+        place = find_municipality(self.settings.my_qth_pref, self.settings.my_qth_city)
+        if place is None:
+            return None
+        return place.latitude, place.longitude
 
     def _show_saved_qth_pins(self) -> None:
         pins, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
@@ -3819,6 +3993,22 @@ class VoiceLoggerApp:
             return
         self._embedded_map_key = signature
         self.embedded_map.load_html(render_google_maps_html(self._qth_pins, key))
+        self._show_selected_qth_range()
+
+    def _show_selected_qth_range(self, _event: object | None = None) -> None:
+        """Draw a circle from the operator's QTH out to the selected station."""
+        pin = self._selected_qth_pin()
+        home = self._my_qth_point()
+        if (
+            pin is None
+            or home is None
+            or pin.latitude is None
+            or pin.longitude is None
+        ):
+            self.embedded_map.run_script(clear_range_script())
+            return
+        meters = distance_km(home[0], home[1], pin.latitude, pin.longitude) * 1000.0
+        self.embedded_map.run_script(range_circle_script(home[0], home[1], meters))
 
     def _selected_qth_pin(self) -> QthPin | None:
         selected = self.qth_tree.selection()
@@ -5499,6 +5689,10 @@ class VoiceLoggerApp:
             transcript_suppressions=normalize_transcript_suppressions(
                 self.settings.transcript_suppressions
             ),
+            my_qth_pref=self.settings.my_qth_pref,
+            my_qth_city=self.settings.my_qth_city,
+            my_qth_latitude=self.settings.my_qth_latitude,
+            my_qth_longitude=self.settings.my_qth_longitude,
         )
 
     def _persist_settings(self) -> None:

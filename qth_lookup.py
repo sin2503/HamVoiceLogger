@@ -9,6 +9,7 @@ street addresses, and license numbers are never stored. Results live in
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 import unicodedata
@@ -575,8 +576,44 @@ html, body, #map {{ height: 100%; margin: 0; background: #e7eeea; }}
 <div id="map"></div>
 <script>
 const pins = {payload};
+let map = null;
+let rangeCircle = null;
+let pendingRange = null;
+function showRange(lat, lng, radius) {{
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !(radius >= 0)) return;
+  pendingRange = {{ lat: lat, lng: lng, radius: radius }};
+  applyRange();
+}}
+function applyRange() {{
+  if (!map || !pendingRange) return;
+  const center = {{ lat: pendingRange.lat, lng: pendingRange.lng }};
+  if (!rangeCircle) {{
+    rangeCircle = new google.maps.Circle({{
+      map: map,
+      center: center,
+      radius: pendingRange.radius,
+      strokeColor: "#1a73e8",
+      strokeOpacity: 0.95,
+      strokeWeight: 2,
+      fillColor: "#1a73e8",
+      fillOpacity: 0.12,
+      clickable: false,
+    }});
+  }} else {{
+    rangeCircle.setCenter(center);
+    rangeCircle.setRadius(pendingRange.radius);
+  }}
+  const circleBounds = rangeCircle.getBounds();
+  if (circleBounds) map.fitBounds(circleBounds, 24);
+}}
+function clearRange() {{
+  pendingRange = null;
+  if (!rangeCircle) return;
+  rangeCircle.setMap(null);
+  rangeCircle = null;
+}}
 function initMap() {{
-  const map = new google.maps.Map(document.getElementById("map"), {{
+  map = new google.maps.Map(document.getElementById("map"), {{
     center: {{ lat: 36.2, lng: 138.0 }},
     zoom: 5,
     mapTypeControl: false,
@@ -607,12 +644,47 @@ function initMap() {{
   }} else if (count > 1) {{
     map.fitBounds(bounds);
   }}
+  applyRange();
 }}
 </script>
 <script async src="https://maps.googleapis.com/maps/api/js?key={key}&callback=initMap"></script>
 </body>
 </html>
 """
+
+
+def _finite(value: float) -> bool:
+    return math.isfinite(value)
+
+
+def range_circle_script(latitude: float, longitude: float, radius_meters: float) -> str:
+    """JavaScript that draws one circle once the in-app map is ready.
+
+    The page is not reloaded. Only numbers are inserted.
+    """
+    lat = float(latitude)
+    lng = float(longitude)
+    radius = float(radius_meters)
+    if not (_finite(lat) and _finite(lng) and _finite(radius)) or radius < 0:
+        return clear_range_script()
+    return (
+        "(function attempt(left){"
+        "if(typeof showRange==='function'){"
+        f"showRange({lat:.6f},{lng:.6f},{radius:.1f});return;"
+        "}"
+        "if(left>0)setTimeout(function(){attempt(left-1);},200);"
+        "})(40);"
+    )
+
+
+def clear_range_script() -> str:
+    """JavaScript that removes the range circle without reloading the map."""
+    return (
+        "(function attempt(left){"
+        "if(typeof clearRange==='function'){clearRange();return;}"
+        "if(left>0)setTimeout(function(){attempt(left-1);},200);"
+        "})(40);"
+    )
 
 
 def google_maps_url(pin: QthPin) -> str:

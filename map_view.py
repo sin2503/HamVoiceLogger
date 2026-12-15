@@ -19,6 +19,7 @@ class EmbeddedMap:
         self.owner = owner
         self._html = ""
         self._loaded = False
+        self._pending_script = ""
         self._after_id: str | None = None
         self._child: Any = None
         self._web: Any = None
@@ -42,6 +43,23 @@ class EmbeddedMap:
         host.bind("<Configure>", self._schedule, add="+")
         host.bind("<Destroy>", self._close, add="+")
         owner.bind("<Configure>", self._schedule, add="+")
+
+    def run_script(self, script: str) -> None:
+        """Run JavaScript in the current page, or after the next load."""
+        self._pending_script = script
+        if self._web is not None and self._loaded:
+            self._eval_pending()
+
+    def _eval_pending(self) -> None:
+        script = self._pending_script
+        if not script or self._web is None:
+            return
+        self._pending_script = ""
+
+        def _ignore(_result: object, _error: object) -> None:
+            return None
+
+        self._web.evaluateJavaScript_completionHandler_(script, _ignore)
 
     def load_html(self, html: str) -> None:
         if html == self._html and (not html or self._loaded):
@@ -88,6 +106,7 @@ class EmbeddedMap:
                 NSURL.URLWithString_("https://localhost/"),
             )
             self._loaded = True
+            self._eval_pending()
         if not self._child.isVisible():
             self._child.orderFront_(None)
 

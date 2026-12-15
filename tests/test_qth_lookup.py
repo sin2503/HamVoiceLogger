@@ -24,6 +24,8 @@ from qth_lookup import (
     load_qth_pins,
     maidenhead_center,
     place_from_hamqth,
+    clear_range_script,
+    range_circle_script,
     render_google_maps_html,
     render_qth_map_html,
     save_google_maps_api_key,
@@ -309,8 +311,15 @@ class MapPageTests(unittest.TestCase):
         html = render_google_maps_html([pin], "AIzaTestKey123")
         self.assertIn("maps.googleapis.com/maps/api/js?key=AIzaTestKey123", html)
         self.assertIn("JA1ABC", html)
+        self.assertIn("function showRange", html)
         self.assertNotIn("<世田谷区>", html)
         self.assertNotIn("SECRET", html)
+
+    def test_range_circle_script_contains_only_numbers(self) -> None:
+        script = range_circle_script(35.726, 139.716, 12345.6)
+        self.assertIn("showRange(35.726000,139.716000,12345.6)", script)
+        self.assertNotIn("JA1", script)
+        self.assertIn("clearRange", clear_range_script())
 
 
 class LogCallsignTests(unittest.TestCase):

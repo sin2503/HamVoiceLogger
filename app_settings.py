@@ -87,6 +87,10 @@ class AppSettings:
     wsjtx_udp_port: int = DEFAULT_WSJTX_UDP_PORT
     wsjtx_udp_multicast: str = ""
     transcript_suppressions: list[str] = field(default_factory=list)
+    my_qth_pref: str = ""
+    my_qth_city: str = ""
+    my_qth_latitude: float | None = None
+    my_qth_longitude: float | None = None
 
 
 def settings_path() -> Path:
@@ -100,6 +104,15 @@ def _as_int(value: Any, default: int | None = None) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _as_optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _as_float(value: Any, default: float) -> float:
@@ -364,6 +377,10 @@ def load_settings(path: Path | None = None) -> AppSettings:
         transcript_suppressions=normalize_transcript_suppressions(
             raw.get("transcript_suppressions")
         ),
+        my_qth_pref=str(raw.get("my_qth_pref") or "").strip(),
+        my_qth_city=str(raw.get("my_qth_city") or "").strip(),
+        my_qth_latitude=_as_optional_float(raw.get("my_qth_latitude")),
+        my_qth_longitude=_as_optional_float(raw.get("my_qth_longitude")),
     )
 
 
