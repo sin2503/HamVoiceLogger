@@ -624,6 +624,38 @@ class LogStore:
             return ordered
         return ordered[:limit]
 
+    def fill_empty_qth(
+        self,
+        locations: dict[str, str],
+        *,
+        skip_ids: set[int] | None = None,
+    ) -> int:
+        """Put a loaded place into QSO rows whose QTH is still blank.
+
+        Rows that already have QTH text are left unchanged, as are ``skip_ids``.
+        Other columns are not written.
+        """
+        skipped = {int(item) for item in (skip_ids or set())}
+        updated = 0
+        with self._connect() as connection:
+            for raw_call, raw_place in locations.items():
+                callsign = _halfwidth(str(raw_call)).upper()
+                place = str(raw_place or "").strip()
+                if not callsign or not place:
+                    continue
+                sql = (
+                    "UPDATE qso_logs SET qth = ? "
+                    "WHERE callsign = ? AND TRIM(IFNULL(qth, '')) = ''"
+                )
+                params: list[Any] = [place, callsign]
+                if skipped:
+                    placeholders = ", ".join("?" for _ in skipped)
+                    sql += f" AND id NOT IN ({placeholders})"
+                    params.extend(sorted(skipped))
+                cursor = connection.execute(sql, params)
+                updated += int(cursor.rowcount)
+        return updated
+
     def list_callsigns(self) -> list[tuple[str, int]]:
         """Return each logged callsign and how many QSO rows use it."""
         with self._connect() as connection:

@@ -131,6 +131,57 @@ class LogStoreQsoTests(unittest.TestCase):
             self.assertEqual(row["is_dx"], "1")
             self.assertEqual(row["is_locked"], "1")
 
+    def test_fill_empty_qth_keeps_existing_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            blank_id = store.add_completed_qso(
+                {
+                    "callsign": "ja1yaa",
+                    "started_at": "2024-01-01T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "  ",
+                }
+            )
+            kept_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA",
+                    "started_at": "2024-01-02T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "横浜市",
+                    "gridsquare": "PM95",
+                }
+            )
+            other_id = store.add_completed_qso(
+                {
+                    "callsign": "7L1ABC",
+                    "started_at": "2024-01-03T00:00:00+00:00",
+                    "mode": "FM",
+                }
+            )
+            skip_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA",
+                    "started_at": "2024-01-04T00:00:00+00:00",
+                    "mode": "FM",
+                }
+            )
+            filled = store.fill_empty_qth(
+                {" ja1yaa ": "東京都豊島区", "7L1ABC": "", "JL1ZZZ": "世田谷区"},
+                skip_ids={skip_id},
+            )
+            self.assertEqual(filled, 1)
+            blank = store.get_qso(blank_id)
+            kept = store.get_qso(kept_id)
+            other = store.get_qso(other_id)
+            skipped = store.get_qso(skip_id)
+            assert blank is not None and kept is not None
+            assert other is not None and skipped is not None
+            self.assertEqual(blank["qth"], "東京都豊島区")
+            self.assertEqual(kept["qth"], "横浜市")
+            self.assertEqual(kept["gridsquare"], "PM95")
+            self.assertEqual(other["qth"], "")
+            self.assertEqual(skipped["qth"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

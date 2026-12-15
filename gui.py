@@ -3722,6 +3722,20 @@ class VoiceLoggerApp:
         except Exception as exc:
             self.events.put(("qth_error", str(exc)))
 
+    def _fill_empty_qth_from_pins(self, pins: list[QthPin]) -> int:
+        """Copy loaded places into blank history QTH cells."""
+        locations = {
+            pin.callsign: pin.location
+            for pin in pins
+            if pin.found and pin.location.strip()
+        }
+        skip_ids = {
+            qso_id
+            for qso_id in (self.active_qso_id, self.editing_qso_id)
+            if qso_id is not None
+        }
+        return self.store.fill_empty_qth(locations, skip_ids=skip_ids)
+
     def _fill_qth_tree(self, pins: list[QthPin]) -> None:
         self._qth_pins = pins
         children = self.qth_tree.get_children()
@@ -3753,10 +3767,19 @@ class VoiceLoggerApp:
         self._qth_loading = False
         self.qth_load_button.configure(state="normal")
         self._fill_qth_tree([pin for pin in result.pins if pin.found])
+        filled = self._fill_empty_qth_from_pins(self._qth_pins)
+        if filled:
+            self._refresh_history()
+        filled_note = (
+            f"空のQTH欄に{filled}件入れました"
+            if filled
+            else "空のQTH欄はありませんでした"
+        )
         self.qth_status_var.set(
             f"所在地 {len(self._qth_pins)}件"
             f"（キャッシュ {result.cached}、HamQTH {result.hamqth_calls}、"
-            f"総務省 {result.soumu_calls}、見つからず {result.missing}）"
+            f"総務省 {result.soumu_calls}、見つからず {result.missing}）。"
+            f"{filled_note}"
         )
         if result.errors:
             preview = "、".join(result.errors[:8])
