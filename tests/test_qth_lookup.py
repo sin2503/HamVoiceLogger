@@ -218,6 +218,37 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(calls["soumu"], 2)
             self.assertEqual(second.pins[0].location, "東京都豊島区")
 
+    def test_slash_suffix_is_looked_up_as_the_base_callsign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            seen: list[str] = []
+
+            def soumu(callsign: str) -> str | None:
+                seen.append(callsign)
+                if callsign == "JA1ABC":
+                    return "東京都豊島区"
+                return None
+
+            result = load_qth_pins(
+                [("JA1ABC/P", 1), ("ja1abc/1", 2), ("JH1XYZ/M", 1)],
+                cache,
+                fetch_soumu=soumu,
+                geocode=lambda place: (35.7, 139.7),
+                pause_seconds=0,
+            )
+            self.assertEqual(seen, ["JA1ABC", "JH1XYZ"])
+            by_call = {pin.callsign: pin for pin in result.pins}
+            self.assertEqual(by_call["JA1ABC"].qso_count, 3)
+            self.assertEqual(by_call["JA1ABC"].location, "東京都豊島区")
+            again = load_qth_pins(
+                [("JA1ABC/P", 1)],
+                cache,
+                fetch_soumu=lambda callsign: (_ for _ in ()).throw(AssertionError(callsign)),
+                pause_seconds=0,
+            )
+            self.assertEqual(again.soumu_calls, 0)
+            self.assertEqual(again.pins[0].callsign, "JA1ABC")
+
     def test_cached_pins_skip_callsigns_that_were_never_fetched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = QthCache(Path(tmp) / "qth_cache.sqlite3")

@@ -27,11 +27,29 @@ def _map_window_class() -> type:
         def canBecomeMainWindow(self) -> bool:  # noqa: N802
             return False
 
-        def orderOut_(self, sender: object) -> None:  # noqa: N802
+        def _hide_ok(self) -> bool:
             allow = getattr(self, "_allow_hide", None)
-            if not (callable(allow) and allow()):
+            return bool(callable(allow) and allow())
+
+        def orderOut_(self, sender: object) -> None:  # noqa: N802
+            if not self._hide_ok():
                 return
             NSWindow.orderOut_(self, sender)
+
+        def orderBack_(self, sender: object) -> None:  # noqa: N802
+            # A click can restack this panel behind the Tk window.
+            return
+
+        def setIsVisible_(self, flag: bool) -> None:  # noqa: N802
+            if not flag and not self._hide_ok():
+                return
+            NSWindow.setIsVisible_(self, flag)
+
+        def orderWindow_relativeTo_(self, place: int, other: int) -> None:  # noqa: N802
+            # 0 is NSWindowOut and -1 is NSWindowBelow.
+            if int(place) <= 0 and not self._hide_ok():
+                return
+            NSWindow.orderWindow_relativeTo_(self, place, other)
 
     _map_window_class.cls = MapWindow  # type: ignore[attr-defined]
     return MapWindow
@@ -274,10 +292,13 @@ class EmbeddedMap:
             return
         from AppKit import NSWindowAbove
 
-        if self._child.parentWindow() is None:
+        parent = self._child.parentWindow()
+        if parent is not self._parent:
+            if parent is not None:
+                parent.removeChildWindow_(self._child)
             self._parent.addChildWindow_ordered_(self._child, NSWindowAbove)
-        if not self._child.isVisible():
-            self._child.orderFront_(None)
+        # isVisible stays true when the panel has only slipped behind.
+        self._child.orderFront_(None)
 
     def _find_owner_window(self) -> Any | None:
         from AppKit import NSApplication

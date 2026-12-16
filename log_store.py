@@ -20,6 +20,13 @@ def _halfwidth(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip()
 
 
+def _callsign_base(value: str) -> str:
+    """Callsign without a slash suffix. ``JA1ABC/P`` and ``JA1ABC/1`` are ``JA1ABC``."""
+    text = _halfwidth(value).upper()
+    base, _slash, _rest = text.partition("/")
+    return base.strip()
+
+
 def _rows_by_start_desc(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Latest real start time first, even when offsets differ."""
 
@@ -583,6 +590,28 @@ class LogStore:
             "recent": recent,
         }
 
+    def list_qsos_for_callsign(self, callsign: str) -> list[dict[str, Any]]:
+        """QSOs for a callsign, including slash suffixes such as ``/P`` and ``/1``.
+
+        ``JA1ABC`` also returns ``JA1ABC/P``. Newest start time comes first.
+        """
+        base = _callsign_base(callsign)
+        if not base:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, started_at, ended_at, callsign, frequency, mode,
+                          received_report, sent_report, operator_name, qth,
+                          gridsquare, station_code
+                   FROM qso_logs
+                   WHERE callsign = ? OR (
+                       INSTR(callsign, '/') > 0 AND
+                       RTRIM(SUBSTR(callsign, 1, INSTR(callsign, '/') - 1)) = ?
+                   )""",
+                (base, base),
+            ).fetchall()
+        return _rows_by_start_desc([dict(row) for row in rows])
+
     def search_qsos(
         self,
         query: str = "",
@@ -632,6 +661,7 @@ class LogStore:
     ) -> int:
         """Put a loaded place into QSO rows whose QTH is still blank.
 
+        A key of ``JA1ABC`` also fills ``JA1ABC/P`` and ``JA1ABC/1``.
         Rows that already have QTH text are left unchanged, as are ``skip_ids``.
         Other columns are not written.
         """
@@ -639,15 +669,19 @@ class LogStore:
         updated = 0
         with self._connect() as connection:
             for raw_call, raw_place in locations.items():
-                callsign = _halfwidth(str(raw_call)).upper()
+                callsign = _callsign_base(str(raw_call))
                 place = str(raw_place or "").strip()
                 if not callsign or not place:
                     continue
                 sql = (
                     "UPDATE qso_logs SET qth = ? "
-                    "WHERE callsign = ? AND TRIM(IFNULL(qth, '')) = ''"
+                    "WHERE TRIM(IFNULL(qth, '')) = '' AND ("
+                    "callsign = ? OR ("
+                    "INSTR(callsign, '/') > 0 AND "
+                    "RTRIM(SUBSTR(callsign, 1, INSTR(callsign, '/') - 1)) = ?"
+                    "))"
                 )
-                params: list[Any] = [place, callsign]
+                params: list[Any] = [place, callsign, callsign]
                 if skipped:
                     placeholders = ", ".join("?" for _ in skipped)
                     sql += f" AND id NOT IN ({placeholders})"

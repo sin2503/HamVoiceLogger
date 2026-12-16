@@ -165,11 +165,25 @@ class LogStoreQsoTests(unittest.TestCase):
                     "mode": "FM",
                 }
             )
+            portable_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-05T00:00:00+00:00",
+                    "mode": "FM",
+                }
+            )
+            other_portable_id = store.add_completed_qso(
+                {
+                    "callsign": "7L1ABC/P",
+                    "started_at": "2024-01-06T00:00:00+00:00",
+                    "mode": "FM",
+                }
+            )
             filled = store.fill_empty_qth(
                 {" ja1yaa ": "東京都豊島区", "7L1ABC": "", "JL1ZZZ": "世田谷区"},
                 skip_ids={skip_id},
             )
-            self.assertEqual(filled, 1)
+            self.assertEqual(filled, 2)
             blank = store.get_qso(blank_id)
             kept = store.get_qso(kept_id)
             other = store.get_qso(other_id)
@@ -179,7 +193,17 @@ class LogStoreQsoTests(unittest.TestCase):
             self.assertEqual(blank["qth"], "東京都豊島区")
             self.assertEqual(kept["qth"], "横浜市")
             self.assertEqual(kept["gridsquare"], "PM95")
+            portable = store.get_qso(portable_id)
+            other_portable = store.get_qso(other_portable_id)
+            assert portable is not None and other_portable is not None
+            listed = store.list_qsos_for_callsign("JA1YAA/1")
+            self.assertEqual(
+                [row["callsign"] for row in listed],
+                ["JA1YAA/P", "JA1YAA", "JA1YAA", "JA1YAA"],
+            )
+            self.assertEqual(portable["qth"], "東京都豊島区")
             self.assertEqual(other["qth"], "")
+            self.assertEqual(other_portable["qth"], "")
             self.assertEqual(skipped["qth"], "")
 
 

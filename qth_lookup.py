@@ -126,7 +126,7 @@ def choose_soumu_location(stations: list[dict[str, Any]], callsign: str) -> str 
     dropped. A fixed station (``移動しない``) wins, and the latest license
     date breaks ties. Licensee names are not read.
     """
-    wanted = callsign.strip().upper()
+    wanted = _normalize_callsign(callsign)
     matches: list[tuple[bool, str, str]] = []
     for station in stations:
         detail = station.get("detailInfo") if isinstance(station, dict) else None
@@ -178,7 +178,7 @@ def fetch_soumu_location(
     timeout: float = 20,
 ) -> str | None:
     """Return the municipality for ``callsign``, or None when it is not published."""
-    normalized = unicodedata.normalize("NFKC", callsign).strip().upper()
+    normalized = _normalize_callsign(callsign)
     if not normalized:
         return None
     collected: list[dict[str, Any]] = []
@@ -258,7 +258,10 @@ def geocode_gsi(
 
 
 def _normalize_callsign(value: str) -> str:
-    return unicodedata.normalize("NFKC", value).strip().upper()
+    """Base callsign. A suffix such as ``/P`` or ``/1`` is not part of the lookup."""
+    text = unicodedata.normalize("NFKC", value).strip().upper()
+    base, _slash, _rest = text.partition("/")
+    return base.strip()
 
 
 class QthCache:

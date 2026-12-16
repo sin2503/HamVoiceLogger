@@ -3733,6 +3733,8 @@ class VoiceLoggerApp:
                 "HamQTHのグリッドかQTHを優先します。取れない局だけ、"
                 "総務省のWeb-APIで市区町村を取得します。名前は保存せず、"
                 "取得済みのコールサインはキャッシュから使います。"
+                "/P や /1 は、スラッシュ以降を外して照会します。"
+                "一覧の右クリックから「QSO確認する」で、その局の交信を表示します。"
                 "設定の自分のQTHから、所在地までの距離を一覧に出します。"
                 "APIキーを保存すると、右にGoogleマップを表示します。"
             ),
@@ -3789,6 +3791,9 @@ class VoiceLoggerApp:
         self.qth_tree.bind("<<TreeviewSelect>>", self._show_selected_qth_range)
         self.qth_tree.bind("<B1-Motion>", self._keep_qth_pointer_in_list)
         self.qth_tree.bind("<Double-1>", self._open_qth_tree_in_google_maps)
+        self.qth_tree.bind("<Button-2>", self._show_qth_qso_menu)
+        self.qth_tree.bind("<Button-3>", self._show_qth_qso_menu)
+        self.qth_tree.bind("<Control-Button-1>", self._show_qth_qso_menu)
         scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=self.qth_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.qth_tree.configure(yscrollcommand=scroll.set)
@@ -4059,6 +4064,120 @@ class VoiceLoggerApp:
             messagebox.showinfo("Googleマップ", "一覧から局を選んでください。", parent=self.root)
             return
         webbrowser.open(google_maps_url(pin))
+
+    def _show_qth_qso_menu(self, event: tk.Event) -> str:
+        """Right-click a map-list row to open that station's QSOs."""
+        if self.qth_tree.identify_region(event.x, event.y) in {"heading", "separator"}:
+            return "break"
+        iid = self.qth_tree.identify_row(event.y)
+        if not iid:
+            return "break"
+        self.qth_tree.selection_set(iid)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(
+            label="QSO確認する",
+            command=lambda callsign=iid: self._open_qth_qso_dialog(callsign),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        self.embedded_map._schedule()
+        return "break"
+
+    def _open_qth_qso_dialog(self, callsign: str) -> None:
+        """Show QSOs for the map row, including slash suffixes, in a dialog."""
+        existing = getattr(self, "_qth_qso_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.destroy()
+            except tk.TclError:
+                pass
+        rows = self.store.list_qsos_for_callsign(callsign)
+        window = tk.Toplevel(self.root)
+        self._qth_qso_dialog = window
+        window.title(f"QSO確認 — {callsign}")
+        window.transient(self.root)
+        window.resizable(True, True)
+        window.minsize(760, 320)
+        count = len(rows)
+        summary = (
+            f"{callsign} のQSO {count}件（/P などの付記も含みます）"
+            if count
+            else f"{callsign} のQSOはありません"
+        )
+        ttk.Label(window, text=summary, style="Muted.TLabel").pack(
+            anchor="w", padx=12, pady=(12, 6)
+        )
+        if rows:
+            columns = (
+                "started_at",
+                "callsign",
+                "mode",
+                "frequency",
+                "received_report",
+                "sent_report",
+                "qth",
+                "operator_name",
+            )
+            headings = {
+                "started_at": "開始",
+                "callsign": "コールサイン",
+                "mode": "モード",
+                "frequency": "周波数",
+                "received_report": "相手レポート",
+                "sent_report": "自分レポート",
+                "qth": "QTH",
+                "operator_name": "名前",
+            }
+            widths = {
+                "started_at": 160,
+                "callsign": 120,
+                "mode": 70,
+                "frequency": 90,
+                "received_report": 100,
+                "sent_report": 100,
+                "qth": 140,
+                "operator_name": 110,
+            }
+            tree_frame = ttk.Frame(window, padding=(12, 0))
+            tree_frame.pack(fill="both", expand=True)
+            tree_frame.columnconfigure(0, weight=1)
+            tree_frame.rowconfigure(0, weight=1)
+            tree = ttk.Treeview(
+                tree_frame, columns=columns, show="headings", height=12
+            )
+            for column in columns:
+                tree.heading(column, text=headings[column])
+                tree.column(
+                    column, width=widths[column], minwidth=50, stretch=False
+                )
+            scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=scrollbar.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            scrollbar.grid(row=0, column=1, sticky="ns")
+            for row in rows:
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(row.get("id") or ""),
+                    values=(
+                        self._format_time(row.get("started_at")),
+                        row.get("callsign") or "",
+                        row.get("mode") or "",
+                        row.get("frequency") or "",
+                        row.get("received_report") or "",
+                        row.get("sent_report") or "",
+                        row.get("qth") or "",
+                        row.get("operator_name") or "",
+                    ),
+                )
+        actions = ttk.Frame(window, padding=(12, 10, 12, 12))
+        actions.pack(fill="x")
+        ttk.Button(actions, text="閉じる", command=window.destroy).pack(side="right")
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
 
     def _open_qth_tree_in_google_maps(self, event: tk.Event) -> None:
         if self.qth_tree.identify_region(event.x, event.y) in {"heading", "separator"}:
