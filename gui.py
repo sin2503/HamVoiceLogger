@@ -3787,6 +3787,7 @@ class VoiceLoggerApp:
             )
         self.qth_tree.grid(row=0, column=0, sticky="nsew")
         self.qth_tree.bind("<<TreeviewSelect>>", self._show_selected_qth_range)
+        self.qth_tree.bind("<B1-Motion>", self._keep_qth_pointer_in_list)
         self.qth_tree.bind("<Double-1>", self._open_qth_tree_in_google_maps)
         scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=self.qth_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -3994,6 +3995,27 @@ class VoiceLoggerApp:
         self._embedded_map_key = signature
         self.embedded_map.load_html(render_google_maps_html(self._qth_pins, key))
         self._show_selected_qth_range()
+
+    def _keep_qth_pointer_in_list(self, event: tk.Event) -> str | None:
+        """Do not let a drag that has moved onto the map repaint the list."""
+        widget = event.widget
+        outside = (
+            event.x < 0
+            or event.y < 0
+            or event.x >= widget.winfo_width()
+            or event.y >= widget.winfo_height()
+        )
+        if outside or self.embedded_map.pointer_is_over_map():
+            try:
+                widget.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                widget.tk.eval("set ::ttk::treeview::State(pressMode) none")
+            except tk.TclError:
+                pass
+            return "break"
+        return None
 
     def _show_selected_qth_range(self, _event: object | None = None) -> None:
         """Draw a circle from the operator's QTH out to the selected station."""
