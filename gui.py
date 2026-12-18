@@ -134,6 +134,8 @@ _QSL_RECEIVED_CODES = {
 }
 _QSL_SENT_LABELS = {value: label for label, value in _QSL_SENT_CODES.items()}
 _QSL_RECEIVED_LABELS = {value: label for label, value in _QSL_RECEIVED_CODES.items()}
+# QSO履歴一覧の初回／追加入力件数（末尾到達で追加）
+_HISTORY_PAGE_SIZE = 300
 
 
 def _is_valid_rs(text: str) -> bool:
@@ -869,6 +871,9 @@ class VoiceLoggerApp:
         self.callbook_lookup_thread: threading.Thread | None = None
         self.close_requested = False
         self._history_after_id: str | None = None
+        self._history_cache: list[dict[str, Any]] = []
+        self._history_shown = 0
+        self._history_loading_more = False
         self._candidate_buttons: list[ttk.Widget] = []
         self.candidate_popup = CandidatePopup(self)
         self._device_map: dict[str, int | None] = {"システム既定": None}
@@ -1967,16 +1972,16 @@ class VoiceLoggerApp:
         # Keep the checkbox column collapsed until delete mode is enabled.
         self.history_tree.column("select", width=0, minwidth=0, stretch=False)
         self.history_tree.grid(row=3, column=1, sticky="nsew")
-        vertical_scrollbar = ttk.Scrollbar(
+        self._history_vscroll = ttk.Scrollbar(
             tab, orient="vertical", command=self.history_tree.yview
         )
-        vertical_scrollbar.grid(row=3, column=2, sticky="ns")
+        self._history_vscroll.grid(row=3, column=2, sticky="ns")
         horizontal_scrollbar = ttk.Scrollbar(
             tab, orient="horizontal", command=self.history_tree.xview
         )
         horizontal_scrollbar.grid(row=4, column=1, sticky="ew")
         self.history_tree.configure(
-            yscrollcommand=vertical_scrollbar.set,
+            yscrollcommand=self._on_history_yscroll,
             xscrollcommand=horizontal_scrollbar.set,
         )
         self.history_tree.bind("<Button-1>", self._on_history_tree_click)
@@ -4741,6 +4746,54 @@ class VoiceLoggerApp:
             ),
         }
 
+    def _history_filters_active(self) -> bool:
+        """True when search text, structured filters, or a calendar day is set."""
+        query = (
+            self.history_search_var.get().strip()
+            if hasattr(self, "history_search_var")
+            else ""
+        )
+        if query:
+            return True
+        if getattr(self, "_history_calendar_day", None) is not None:
+            return True
+        kwargs = self._history_filter_kwargs()
+        mode = str(kwargs.get("mode") or "").strip()
+        if mode and mode not in {"すべて", "ALL", "*"}:
+            return True
+        if kwargs.get("dx_only"):
+            return True
+        if kwargs.get("qsl"):
+            return True
+        if kwargs.get("date_from") or kwargs.get("date_to"):
+            return True
+        return False
+
+    def _ask_history_export_scope(self, title: str) -> bool | None:
+        """Ask filtered vs all when filters are on.
+
+        Returns ``True`` for filtered rows, ``False`` for every QSO,
+        ``None`` when the operator cancels.
+        """
+        if not self._history_filters_active():
+            return False
+        answer = messagebox.askyesnocancel(
+            title,
+            "検索条件がかかっています。\n\n"
+            "はい: 条件に一致する分だけ出力\n"
+            "いいえ: 全件を出力\n"
+            "キャンセル: 中止",
+            parent=self.root,
+        )
+        if answer is None:
+            return None
+        return bool(answer)
+
+    def _history_export_rows(self, *, filtered: bool) -> list[dict[str, Any]]:
+        if filtered:
+            return self._history_rows(limit=-1)
+        return self.store.search_qsos("", limit=-1)
+
     def _clear_history_filters(self) -> None:
         if hasattr(self, "history_search_var"):
             self.history_search_var.set("")
@@ -5268,6 +5321,7 @@ class VoiceLoggerApp:
 
         A selected calendar day uses the JST date and ignores the typed range.
         Without a selected day, the existing search filters apply.
+        ``limit < 0`` returns every matching row.
         """
         query = self.history_search_var.get() if hasattr(self, "history_search_var") else ""
         kwargs = self._history_filter_kwargs()
@@ -5277,13 +5331,106 @@ class VoiceLoggerApp:
         wide = dict(kwargs)
         wide["date_from"] = ""
         wide["date_to"] = ""
-        rows = self.store.search_qsos(query, limit=100_000, **wide)
+        rows = self.store.search_qsos(query, limit=-1, **wide)
         matched = [
             row
             for row in rows
             if jst_date_of(str(row.get("started_at") or "")) == selected
         ]
+        if limit < 0:
+            return matched
         return matched[:limit]
+
+    def _on_history_yscroll(self, first: str, last: str) -> None:
+        if hasattr(self, "_history_vscroll"):
+            self._history_vscroll.set(first, last)
+        try:
+            if float(last) >= 0.999:
+                self._load_more_history()
+        except ValueError:
+            return
+
+    def _insert_history_row(self, row: dict[str, Any]) -> None:
+        iid = str(row["id"])
+        self.history_tree.insert(
+            "",
+            "end",
+            iid=iid,
+            values=(
+                self._history_select_mark(iid),
+                self._history_lock_mark(iid),
+                self._format_time(row["started_at"]),
+                self._format_time(row["ended_at"]),
+                row["callsign"],
+                "DX" if str(row.get("is_dx") or "") == "1" else "",
+                row["operator_name"],
+                row["qth"],
+                row["country"],
+                row["dxcc_details"],
+                row["continent"],
+                row["gridsquare"],
+                row["station_code"],
+                row["frequency"],
+                row["mode"],
+                row["received_report"],
+                row["sent_report"],
+                _QSL_SENT_LABELS.get(row["qsl_sent"], row["qsl_sent"] or "未設定"),
+                _QSL_RECEIVED_LABELS.get(
+                    row["qsl_received"], row["qsl_received"] or "未設定"
+                ),
+                row["qsl_via"],
+                row["notes"],
+                row["remarks2"],
+            ),
+        )
+
+    def _append_history_page(self) -> None:
+        cache = self._history_cache
+        shown = self._history_shown
+        if shown >= len(cache):
+            return
+        page = cache[shown : shown + _HISTORY_PAGE_SIZE]
+        for row in page:
+            self._insert_history_row(row)
+        self._history_shown = shown + len(page)
+
+    def _load_more_history(self) -> None:
+        """Append the next page when the viewport already shows the list end."""
+        if self._history_loading_more:
+            return
+        if not hasattr(self, "history_tree"):
+            return
+        if self._history_shown >= len(self._history_cache):
+            return
+        try:
+            _first, last = self.history_tree.yview()
+            if float(last) < 0.999:
+                return
+        except (tk.TclError, ValueError):
+            return
+        self._history_loading_more = True
+        try:
+            self._append_history_page()
+        finally:
+            self._history_loading_more = False
+        if self._history_shown >= len(self._history_cache):
+            return
+        try:
+            _first, last = self.history_tree.yview()
+            if float(last) >= 0.999:
+                self.root.after_idle(self._load_more_history)
+        except (tk.TclError, ValueError):
+            return
+
+    def _set_history_count(self) -> None:
+        if not hasattr(self, "history_count_var"):
+            return
+        total = len(self._history_cache)
+        selected = getattr(self, "_history_calendar_day", None)
+        if selected is not None:
+            self.history_count_var.set(f"{selected.month}/{selected.day} {total}件")
+        else:
+            self.history_count_var.set(f"{total}件")
 
     def _history_report_samples(self) -> list[tuple[str, str]]:
         query = self.history_search_var.get() if hasattr(self, "history_search_var") else ""
@@ -5396,62 +5543,29 @@ class VoiceLoggerApp:
         previous_checked = set(self._history_checked)
         for item in self.history_tree.get_children():
             self.history_tree.delete(item)
-        selected = getattr(self, "_history_calendar_day", None)
-        rows = self._history_rows(limit=100_000 if selected is not None else 300)
-        visible_ids = {str(row["id"]) for row in rows}
+        self._history_cache = self._history_rows(limit=-1)
+        self._history_shown = 0
+        matching_ids = {str(row["id"]) for row in self._history_cache}
         self._history_locked = {
             str(row["id"])
-            for row in rows
+            for row in self._history_cache
             if str(row.get("is_locked") or "") == "1"
         }
         self._history_checked = {
             iid
-            for iid in (previous_checked & visible_ids)
+            for iid in (previous_checked & matching_ids)
             if not self._history_row_is_protected(iid)
         }
-        for row in rows:
-            iid = str(row["id"])
-            self.history_tree.insert(
-                "",
-                "end",
-                iid=iid,
-                values=(
-                    self._history_select_mark(iid),
-                    self._history_lock_mark(iid),
-                    self._format_time(row["started_at"]),
-                    self._format_time(row["ended_at"]),
-                    row["callsign"],
-                    "DX" if str(row.get("is_dx") or "") == "1" else "",
-                    row["operator_name"],
-                    row["qth"],
-                    row["country"],
-                    row["dxcc_details"],
-                    row["continent"],
-                    row["gridsquare"],
-                    row["station_code"],
-                    row["frequency"],
-                    row["mode"],
-                    row["received_report"],
-                    row["sent_report"],
-                    _QSL_SENT_LABELS.get(row["qsl_sent"], row["qsl_sent"] or "未設定"),
-                    _QSL_RECEIVED_LABELS.get(
-                        row["qsl_received"], row["qsl_received"] or "未設定"
-                    ),
-                    row["qsl_via"],
-                    row["notes"],
-                    row["remarks2"],
-                ),
-            )
-        if hasattr(self, "history_count_var"):
-            if selected is not None:
-                self.history_count_var.set(
-                    f"{selected.month}/{selected.day} {len(rows)}件"
-                )
-            else:
-                self.history_count_var.set(f"{len(rows)}件")
+        self._append_history_page()
+        self._set_history_count()
         self._update_history_delete_controls()
+        # 画面に収まるあいだは、スクロール無しでも続きを足す
+        self.root.after_idle(self._load_more_history)
 
     def _export_history_adif(self) -> None:
+        scope = self._ask_history_export_scope("ADIF出力")
+        if scope is None:
+            return
         destination = filedialog.asksaveasfilename(
             parent=self.root,
             title="ADIFログを書き出す",
@@ -5467,7 +5581,7 @@ class VoiceLoggerApp:
         if not destination:
             return
 
-        records = self._history_rows(limit=100_000)
+        records = self._history_export_rows(filtered=scope)
         path = destination.lower()
         try:
             if path.endswith(".adx"):
@@ -5494,8 +5608,9 @@ class VoiceLoggerApp:
             messagebox.showerror("ADIF出力エラー", str(exc))
             return
 
+        scope_note = "現在の検索条件" if scope else "全件"
         message = (
-            f"{result.exported}件を書き出しました（現在の検索条件）。\n"
+            f"{result.exported}件を書き出しました（{scope_note}）。\n"
             "日時はUTCです。DXフラグ付きは COMMENT に DX を付与します。"
         )
         if result.skipped_incomplete:
@@ -5508,6 +5623,9 @@ class VoiceLoggerApp:
         messagebox.showinfo("ADIF出力", message)
 
     def _export_history_hamlog_csv(self) -> None:
+        scope = self._ask_history_export_scope("HAMLOG CSV出力")
+        if scope is None:
+            return
         destination = filedialog.asksaveasfilename(
             parent=self.root,
             title="Turbo HAMLOG用CSVを書き出す",
@@ -5518,15 +5636,16 @@ class VoiceLoggerApp:
         if not destination:
             return
 
-        records = self._history_rows(limit=100_000)
+        records = self._history_export_rows(filtered=scope)
         try:
             result = export_hamlog_csv(records, destination)
         except (OSError, ValueError, UnicodeError) as exc:
             messagebox.showerror("HAMLOG CSV出力エラー", str(exc))
             return
 
+        scope_note = "現在の検索条件" if scope else "全件"
         message = (
-            f"{result.exported}件を書き出しました（現在の検索条件）。\n"
+            f"{result.exported}件を書き出しました（{scope_note}）。\n"
             "日時はJST（HH:MMJ）です。DXフラグ付きは Remarks1 先頭に [DX] を付けます。\n"
             "Turbo HAMLOG の「データのインポート」→「CSVファイルから」で取り込めます。"
             "\n※「データに上書き」は使わず、追加で取り込んでください。"
