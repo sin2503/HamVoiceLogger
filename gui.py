@@ -3795,6 +3795,7 @@ class VoiceLoggerApp:
         self.qth_tree.grid(row=0, column=0, sticky="nsew")
         self.qth_tree.bind("<<TreeviewSelect>>", self._show_selected_qth_range)
         self.qth_tree.bind("<B1-Motion>", self._keep_qth_pointer_in_list)
+        self.qth_tree.bind("<ButtonRelease-1>", self._select_qth_tree_row)
         self.qth_tree.bind("<Double-1>", self._open_qth_tree_in_google_maps)
         self.qth_tree.bind("<Button-2>", self._show_qth_qso_menu)
         self.qth_tree.bind("<Button-3>", self._show_qth_qso_menu)
@@ -3909,6 +3910,7 @@ class VoiceLoggerApp:
             )
         if selected and self.qth_tree.exists(selected[0]):
             self.qth_tree.selection_set(selected[0])
+            self.qth_tree.focus(selected[0])
             self.qth_tree.see(selected[0])
 
     def _qth_distance_km(self, pin: QthPin) -> float | None:
@@ -4042,15 +4044,29 @@ class VoiceLoggerApp:
         meters = distance_km(home[0], home[1], pin.latitude, pin.longitude) * 1000.0
         self.embedded_map.run_script(range_circle_script(home[0], home[1], meters))
 
-    def _selected_qth_pin(self) -> QthPin | None:
-        selected = self.qth_tree.selection()
-        if not selected:
+    def _qth_pin_by_callsign(self, callsign: str) -> QthPin | None:
+        wanted = str(callsign or "")
+        if not wanted:
             return None
-        callsign = selected[0]
         for pin in self._qth_pins:
-            if pin.callsign == callsign:
+            if pin.callsign == wanted:
                 return pin
         return None
+
+    def _selected_qth_pin(self) -> QthPin | None:
+        selected = self.qth_tree.selection()
+        iid = str(selected[0]) if selected else str(self.qth_tree.focus() or "")
+        return self._qth_pin_by_callsign(iid)
+
+    def _select_qth_tree_row(self, event: tk.Event) -> None:
+        """Keep the clicked row selected even if Treeview drops the highlight."""
+        if self.qth_tree.identify_region(event.x, event.y) in {"heading", "separator"}:
+            return
+        iid = self.qth_tree.identify_row(event.y)
+        if not iid:
+            return
+        self.qth_tree.selection_set(iid)
+        self.qth_tree.focus(iid)
 
     def _open_qth_map(self) -> None:
         if not self._qth_pins:
@@ -4191,7 +4207,12 @@ class VoiceLoggerApp:
         if not iid:
             return
         self.qth_tree.selection_set(iid)
-        self._open_selected_qth_in_google_maps()
+        self.qth_tree.focus(iid)
+        pin = self._qth_pin_by_callsign(iid)
+        if pin is None:
+            messagebox.showinfo("Googleマップ", "一覧から局を選んでください。", parent=self.root)
+            return
+        webbrowser.open(google_maps_url(pin))
 
     def _poll_events(self) -> None:
         if self._poll_busy:
