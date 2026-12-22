@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import math
 import queue
 import sys
@@ -136,6 +137,212 @@ _QSL_SENT_LABELS = {value: label for label, value in _QSL_SENT_CODES.items()}
 _QSL_RECEIVED_LABELS = {value: label for label, value in _QSL_RECEIVED_CODES.items()}
 # QSO履歴一覧の初回／追加入力件数（末尾到達で追加）
 _HISTORY_PAGE_SIZE = 300
+_MACOS_TIS: dict[str, Any] | None = None
+_MACOS_ROMAN_MODE = "com.apple.inputmethod.Roman"
+_MACOS_ABC_LAYOUT = "com.apple.keylayout.ABC"
+
+
+def _macos_tis() -> dict[str, Any] | None:
+    """Load macOS Text Input Source APIs. Missing frameworks return None."""
+    global _MACOS_TIS
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_TIS is not None:
+        return _MACOS_TIS or None
+    try:
+        hit = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/Carbon.framework/Frameworks/"
+            "HIToolbox.framework/HIToolbox"
+        )
+        cf = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+
+        def bind(lib: ctypes.CDLL, name: str, restype: Any, argtypes: list[Any]) -> Any:
+            func = getattr(lib, name)
+            func.restype = restype
+            func.argtypes = argtypes
+            return func
+
+        apis = {
+            "hit": hit,
+            "copy_current": bind(
+                hit, "TISCopyCurrentKeyboardInputSource", ctypes.c_void_p, []
+            ),
+            "select": bind(hit, "TISSelectInputSource", ctypes.c_int, [ctypes.c_void_p]),
+            "enable": bind(hit, "TISEnableInputSource", ctypes.c_int, [ctypes.c_void_p]),
+            "create_list": bind(
+                hit,
+                "TISCreateInputSourceList",
+                ctypes.c_void_p,
+                [ctypes.c_void_p, ctypes.c_bool],
+            ),
+            "property": bind(
+                hit,
+                "TISGetInputSourceProperty",
+                ctypes.c_void_p,
+                [ctypes.c_void_p, ctypes.c_void_p],
+            ),
+            "array_count": bind(cf, "CFArrayGetCount", ctypes.c_long, [ctypes.c_void_p]),
+            "array_at": bind(
+                cf, "CFArrayGetValueAtIndex", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_long]
+            ),
+            "release": bind(cf, "CFRelease", None, [ctypes.c_void_p]),
+            "cfstring": bind(
+                cf,
+                "CFStringGetCString",
+                ctypes.c_bool,
+                [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32],
+            ),
+            "cfbool": bind(cf, "CFBooleanGetValue", ctypes.c_bool, [ctypes.c_void_p]),
+        }
+    except Exception:
+        _MACOS_TIS = {}
+        return None
+    _MACOS_TIS = apis
+    return apis
+
+
+def _macos_cfstring(apis: dict[str, Any], ref: int | None) -> str:
+    if not ref:
+        return ""
+    buf = ctypes.create_string_buffer(512)
+    if apis["cfstring"](ref, buf, 512, 0x08000100):
+        return buf.value.decode("utf-8")
+    return ""
+
+
+def _macos_tis_key(apis: dict[str, Any], name: str) -> ctypes.c_void_p:
+    return ctypes.c_void_p.in_dll(apis["hit"], name)
+
+
+def _macos_source_text(apis: dict[str, Any], source: int, key_name: str) -> str:
+    return _macos_cfstring(apis, apis["property"](source, _macos_tis_key(apis, key_name)))
+
+
+def _macos_source_flag(apis: dict[str, Any], source: int, key_name: str) -> bool:
+    value = apis["property"](source, _macos_tis_key(apis, key_name))
+    return bool(value) and bool(apis["cfbool"](value))
+
+
+def _macos_current_input() -> dict[str, Any] | None:
+    apis = _macos_tis()
+    if apis is None:
+        return None
+    source = apis["copy_current"]()
+    if not source:
+        return None
+    try:
+        return {
+            "id": _macos_source_text(apis, source, "kTISPropertyInputSourceID"),
+            "bundle": _macos_source_text(apis, source, "kTISPropertyBundleID"),
+            "mode": _macos_source_text(apis, source, "kTISPropertyInputModeID"),
+            "ascii": _macos_source_flag(
+                apis, source, "kTISPropertyInputSourceIsASCIICapable"
+            ),
+        }
+    finally:
+        apis["release"](source)
+
+
+def _macos_input_sources() -> list[dict[str, Any]]:
+    apis = _macos_tis()
+    if apis is None:
+        return []
+    array = apis["create_list"](None, True)
+    if not array:
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for index in range(int(apis["array_count"](array))):
+            source = apis["array_at"](array, index)
+            if not source:
+                continue
+            rows.append(
+                {
+                    "id": _macos_source_text(apis, source, "kTISPropertyInputSourceID"),
+                    "bundle": _macos_source_text(apis, source, "kTISPropertyBundleID"),
+                    "mode": _macos_source_text(apis, source, "kTISPropertyInputModeID"),
+                    "type": _macos_source_text(apis, source, "kTISPropertyInputSourceType"),
+                    "ascii": _macos_source_flag(
+                        apis, source, "kTISPropertyInputSourceIsASCIICapable"
+                    ),
+                    "enabled": _macos_source_flag(
+                        apis, source, "kTISPropertyInputSourceIsEnabled"
+                    ),
+                    "selectable": _macos_source_flag(
+                        apis, source, "kTISPropertyInputSourceIsSelectCapable"
+                    ),
+                }
+            )
+    finally:
+        apis["release"](array)
+    return rows
+
+
+def _macos_halfwidth_target(bundle_id: str) -> str:
+    """Prefer the current IME's Roman mode, then ABC, then another ASCII layout."""
+    sources = [row for row in _macos_input_sources() if row["selectable"] and row["id"]]
+    roman = [
+        row
+        for row in sources
+        if row["bundle"] == bundle_id and row["mode"] == _MACOS_ROMAN_MODE and row["ascii"]
+    ]
+    if roman:
+        return str(roman[0]["id"])
+    same_ime = [
+        row
+        for row in sources
+        if row["bundle"] == bundle_id
+        and row["ascii"]
+        and row["type"] == "TISTypeKeyboardInputMode"
+    ]
+    if same_ime:
+        return str(same_ime[0]["id"])
+    for row in sources:
+        if row["id"] == _MACOS_ABC_LAYOUT and row["ascii"]:
+            return _MACOS_ABC_LAYOUT
+    for row in sources:
+        if row["enabled"] and row["ascii"] and row["type"] == "TISTypeKeyboardLayout":
+            return str(row["id"])
+    return ""
+
+
+def _macos_select_input_source(source_id: str, *, enable: bool = False) -> bool:
+    if not source_id:
+        return False
+    apis = _macos_tis()
+    if apis is None:
+        return False
+    array = apis["create_list"](None, True)
+    if not array:
+        return False
+    try:
+        for index in range(int(apis["array_count"](array))):
+            source = apis["array_at"](array, index)
+            if not source:
+                continue
+            if _macos_source_text(apis, source, "kTISPropertyInputSourceID") != source_id:
+                continue
+            if enable:
+                apis["enable"](source)
+            return int(apis["select"](source)) == 0
+    finally:
+        apis["release"](array)
+    return False
+
+
+def _macos_force_halfwidth_input() -> str | None:
+    """Switch macOS input to half-width ASCII. Return the source id to restore."""
+    current = _macos_current_input()
+    if current is None or current["ascii"] or not current["id"]:
+        return None
+    target = _macos_halfwidth_target(str(current["bundle"]))
+    if not target or target == current["id"]:
+        return None
+    if not _macos_select_input_source(target, enable=True):
+        return None
+    return str(current["id"])
 
 
 def _is_valid_rs(text: str) -> bool:
@@ -857,6 +1064,7 @@ class VoiceLoggerApp:
         self.store = LogStore()
         self.qth_cache = QthCache()
         self._qth_pins: list[QthPin] = []
+        self._qth_filter_ime_restore_id: str | None = None
         self._qth_distance_nearest_first: bool | None = None
         self._qth_loading = False
         self._embedded_map_key: tuple[object, ...] | None = None
@@ -3758,9 +3966,27 @@ class VoiceLoggerApp:
         body.add(list_wrap, weight=1)
         body.add(map_wrap, weight=3)
         list_wrap.columnconfigure(0, weight=1)
-        list_wrap.rowconfigure(0, weight=1)
+        list_wrap.rowconfigure(1, weight=1)
         map_wrap.columnconfigure(0, weight=1)
         map_wrap.rowconfigure(0, weight=1)
+        filter_row = ttk.Frame(list_wrap)
+        filter_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(filter_row, text="コールサイン").pack(side="left")
+        self.qth_callsign_filter_var = tk.StringVar()
+        self._qth_filter_normalizing = False
+        filter_entry = ttk.Entry(
+            filter_row, textvariable=self.qth_callsign_filter_var, width=16
+        )
+        filter_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        filter_entry.bind("<FocusIn>", self._force_qth_filter_halfwidth_ime)
+        filter_entry.bind("<FocusOut>", self._restore_qth_filter_ime)
+        self.qth_callsign_filter_var.trace_add(
+            "write", self._on_qth_callsign_filter
+        )
+        self.qth_filter_count_var = tk.StringVar(value="")
+        ttk.Label(
+            filter_row, textvariable=self.qth_filter_count_var, style="Muted.TLabel"
+        ).pack(side="right")
         columns = ("callsign", "location", "distance", "source", "count")
         self.qth_tree = ttk.Treeview(
             list_wrap, columns=columns, show="headings", selectmode="browse"
@@ -3792,7 +4018,7 @@ class VoiceLoggerApp:
             self.qth_tree.column(
                 column, width=widths[column], minwidth=24, stretch=False, anchor=anchor
             )
-        self.qth_tree.grid(row=0, column=0, sticky="nsew")
+        self.qth_tree.grid(row=1, column=0, sticky="nsew")
         self.qth_tree.bind("<<TreeviewSelect>>", self._show_selected_qth_range)
         self.qth_tree.bind("<B1-Motion>", self._keep_qth_pointer_in_list)
         self.qth_tree.bind("<ButtonRelease-1>", self._select_qth_tree_row)
@@ -3801,7 +4027,7 @@ class VoiceLoggerApp:
         self.qth_tree.bind("<Button-3>", self._show_qth_qso_menu)
         self.qth_tree.bind("<Control-Button-1>", self._show_qth_qso_menu)
         scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=self.qth_tree.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
+        scroll.grid(row=1, column=1, sticky="ns")
         self.qth_tree.configure(yscrollcommand=scroll.set)
         self.map_host = tk.Frame(map_wrap, background="#e7eeea")
         self.map_host.grid(row=0, column=0, sticky="nsew")
@@ -3872,13 +4098,57 @@ class VoiceLoggerApp:
         self._qth_distance_nearest_first = self._qth_distance_nearest_first is not True
         self._paint_qth_tree()
 
+    def _halfwidth_callsign_filter(self, value: str) -> str:
+        """Full-width ASCII becomes half-width. Other characters are dropped."""
+        text = unicodedata.normalize("NFKC", value or "").upper()
+        return "".join(ch for ch in text if ch.isascii() and (ch.isalnum() or ch == "/"))
+
+    def _force_qth_filter_halfwidth_ime(self, _event: object | None = None) -> None:
+        if self._qth_filter_ime_restore_id:
+            return
+        previous = _macos_force_halfwidth_input()
+        if previous:
+            self._qth_filter_ime_restore_id = previous
+
+    def _restore_qth_filter_ime(self, _event: object | None = None) -> None:
+        previous = self._qth_filter_ime_restore_id
+        self._qth_filter_ime_restore_id = None
+        if previous:
+            _macos_select_input_source(previous)
+
+    def _qth_callsign_filter_text(self) -> str:
+        if not hasattr(self, "qth_callsign_filter_var"):
+            return ""
+        return self._halfwidth_callsign_filter(self.qth_callsign_filter_var.get())
+
+    def _visible_qth_pins(self) -> list[QthPin]:
+        """Pins whose callsign contains the typed filter, in the current order."""
+        needle = self._qth_callsign_filter_text()
+        if not needle:
+            return list(self._qth_pins)
+        return [pin for pin in self._qth_pins if needle in pin.callsign]
+
+    def _on_qth_callsign_filter(self, *_args: object) -> None:
+        if self._qth_filter_normalizing:
+            return
+        raw = self.qth_callsign_filter_var.get()
+        halfwidth = self._halfwidth_callsign_filter(raw)
+        if halfwidth != raw:
+            self._qth_filter_normalizing = True
+            try:
+                self.qth_callsign_filter_var.set(halfwidth)
+            finally:
+                self._qth_filter_normalizing = False
+        self._paint_qth_tree()
+        self._show_selected_qth_range()
+
     def _fill_qth_tree(self, pins: list[QthPin]) -> None:
         self._qth_pins = list(pins)
         self._paint_qth_tree()
 
     def _paint_qth_tree(self) -> None:
         nearest_first = self._qth_distance_nearest_first
-        ordered = self._qth_pins
+        ordered = self._visible_qth_pins()
         if nearest_first is not None:
             ordered = sort_by_distance(
                 ordered, self._qth_distance_km, nearest_first=nearest_first
@@ -3912,6 +4182,13 @@ class VoiceLoggerApp:
             self.qth_tree.selection_set(selected[0])
             self.qth_tree.focus(selected[0])
             self.qth_tree.see(selected[0])
+        if hasattr(self, "qth_filter_count_var"):
+            shown = len(ordered)
+            total = len(self._qth_pins)
+            if self._qth_callsign_filter_text():
+                self.qth_filter_count_var.set(f"{shown} / {total}件")
+            else:
+                self.qth_filter_count_var.set(f"{total}件" if total else "")
 
     def _qth_distance_km(self, pin: QthPin) -> float | None:
         if pin.latitude is None or pin.longitude is None:
@@ -5845,6 +6122,7 @@ class VoiceLoggerApp:
 
     def _on_close(self) -> None:
         self.close_requested = True
+        self._restore_qth_filter_ime()
         self._persist_settings()
         if self.worker is not None and self.worker.is_alive():
             if self.stop_event is not None:
@@ -5997,6 +6275,7 @@ class VoiceLoggerApp:
                 pass
 
     def _finish_close(self) -> None:
+        self._restore_qth_filter_ime()
         self.candidate_popup.hide(destroy=True)
         self._persist_settings()
         if self.editing_qso_id is not None:
