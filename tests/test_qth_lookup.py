@@ -23,7 +23,9 @@ from qth_lookup import (
     cached_qth_pins,
     load_qth_pins,
     maidenhead_center,
+    merge_map_pins,
     place_from_hamqth,
+    suffix_qth_pins,
     clear_range_script,
     range_circle_script,
     render_google_maps_html,
@@ -249,6 +251,51 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(again.soumu_calls, 0)
             self.assertEqual(again.pins[0].callsign, "JA1ABC")
 
+    def test_suffix_qth_becomes_its_own_pin(self) -> None:
+        pins = suffix_qth_pins(
+            [
+                ("JA1ABC/P", "神奈川県箱根町", 2),
+                ("JA1ABC/1", "PM95", 1),
+                ("JA1ABC/P", "", 1),
+            ]
+        )
+        by_id = {pin.identity: pin for pin in pins}
+        portable = by_id["JA1ABC/P\t神奈川県箱根町"]
+        mobile = by_id["JA1ABC/1\tPM95"]
+        self.assertEqual(len(pins), 2)
+        self.assertEqual(portable.callsign, "JA1ABC/P")
+        self.assertEqual(portable.location, "神奈川県箱根町")
+        self.assertEqual(portable.source, "qso")
+        self.assertEqual(portable.qso_count, 2)
+        self.assertTrue(portable.found)
+        self.assertIsNotNone(portable.latitude)
+        self.assertIsNotNone(mobile.latitude)
+        merged = merge_map_pins(
+            [QthPin("JA1ABC", "東京都豊島区", 35.7, 139.7, "soumu", 4)],
+            pins,
+        )
+        self.assertEqual(
+            [pin.callsign for pin in merged],
+            ["JA1ABC", "JA1ABC/1", "JA1ABC/P"],
+        )
+        home = (35.68, 139.76)
+        same = suffix_qth_pins([("JA1ABC/P", "東京都豊島区", 1)])
+        hidden = merge_map_pins(
+            [QthPin("JA1ABC", "東京都豊島区", 35.726121, 139.716678, "soumu", 1)],
+            same,
+            home=home,
+        )
+        self.assertEqual([pin.callsign for pin in hidden], ["JA1ABC"])
+        farther = merge_map_pins(
+            [QthPin("JA1ABC", "東京都豊島区", 35.726121, 139.716678, "soumu", 1)],
+            pins,
+            home=home,
+        )
+        self.assertEqual(
+            [pin.callsign for pin in farther],
+            ["JA1ABC", "JA1ABC/1", "JA1ABC/P"],
+        )
+
     def test_cached_pins_skip_callsigns_that_were_never_fetched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
@@ -343,7 +390,7 @@ class MapPageTests(unittest.TestCase):
         self.assertIn("maps.googleapis.com/maps/api/js?key=AIzaTestKey123", html)
         self.assertIn("JA1ABC", html)
         self.assertIn("function showRange", html)
-        self.assertIn("window.__hvlSelectedPin = String(pin.callsign)", html)
+        self.assertIn("window.__hvlSelectedPin = String(pin.id || pin.callsign)", html)
         self.assertNotIn("<世田谷区>", html)
         self.assertNotIn("SECRET", html)
 

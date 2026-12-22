@@ -11,6 +11,7 @@ from municipalities import (
     distance_km,
     find_municipality,
     format_distance,
+    match_place_text,
     municipalities_in,
     prefectures,
     sort_by_distance,
@@ -28,6 +29,13 @@ class MunicipalityTests(unittest.TestCase):
         self.assertNotIn("札幌市", tokyo)
         self.assertIsNotNone(find_municipality("北海道", "札幌市中央区"))
         self.assertIsNone(find_municipality("東京都", "札幌市中央区"))
+        hakone = match_place_text("神奈川県箱根町")
+        assert hakone is not None
+        self.assertEqual(hakone.name, "箱根町")
+        unique = match_place_text("豊島区")
+        assert unique is not None
+        self.assertEqual(unique.label, "東京都豊島区")
+        self.assertIsNone(match_place_text("府中市"))
 
     def test_distance_label_uses_representative_points(self) -> None:
         home = find_municipality("東京都", "千代田区")

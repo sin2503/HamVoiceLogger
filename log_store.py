@@ -612,6 +612,66 @@ class LogStore:
             ).fetchall()
         return _rows_by_start_desc([dict(row) for row in rows])
 
+    def list_qth_groups_for_callsign(self, callsign: str) -> list[dict[str, Any]]:
+        """QTH rows grouped by the exact callsign, keeping ``/P`` and ``/1`` separate.
+
+        The base callsign comes first. ``qth`` is the shared text when every row
+        in the group has the same value, otherwise an empty string and
+        ``mixed`` is true.
+        """
+        groups: dict[str, dict[str, Any]] = {}
+        for row in self.list_qsos_for_callsign(callsign):
+            exact = _halfwidth(str(row.get("callsign") or "")).upper()
+            if not exact:
+                continue
+            qth = str(row.get("qth") or "").strip()
+            group = groups.get(exact)
+            if group is None:
+                groups[exact] = {
+                    "callsign": exact,
+                    "count": 1,
+                    "qth": qth,
+                    "mixed": False,
+                    "ids": [int(row["id"])],
+                }
+                continue
+            group["count"] = int(group["count"]) + 1
+            group["ids"].append(int(row["id"]))
+            if qth != group["qth"]:
+                group["mixed"] = True
+                group["qth"] = ""
+        ordered = sorted(
+            groups.values(),
+            key=lambda item: (1 if "/" in str(item["callsign"]) else 0, str(item["callsign"])),
+        )
+        return ordered
+
+    def set_qth_for_exact_callsign(
+        self,
+        callsign: str,
+        qth: str,
+        *,
+        skip_ids: set[int] | None = None,
+    ) -> int:
+        """Write one QTH onto every QSO whose callsign matches exactly.
+
+        ``JA1ABC`` does not change ``JA1ABC/P``. ``skip_ids`` are left unchanged.
+        """
+        exact = _halfwidth(callsign).upper()
+        if not exact:
+            return 0
+        place = str(qth or "").strip()
+        skipped = {int(item) for item in (skip_ids or set())}
+        sql = "UPDATE qso_logs SET qth = ? WHERE callsign = ?"
+        params: list[Any] = [place, exact]
+        if skipped:
+            placeholders = ", ".join("?" for _ in skipped)
+            sql += f" AND id NOT IN ({placeholders})"
+            params.extend(sorted(skipped))
+        with self._connect() as connection:
+            cursor = connection.execute(sql, params)
+            return int(cursor.rowcount)
+
     def search_qsos(
         self,
         query: str = "",
@@ -661,9 +721,9 @@ class LogStore:
     ) -> int:
         """Put a loaded place into QSO rows whose QTH is still blank.
 
-        A key of ``JA1ABC`` also fills ``JA1ABC/P`` and ``JA1ABC/1``.
-        Rows that already have QTH text are left unchanged, as are ``skip_ids``.
-        Other columns are not written.
+        A key of ``JA1ABC`` fills only that exact callsign. ``JA1ABC/P`` and
+        ``JA1ABC/1`` keep their own QTH. Rows that already have QTH text are
+        left unchanged, as are ``skip_ids``. Other columns are not written.
         """
         skipped = {int(item) for item in (skip_ids or set())}
         updated = 0
@@ -675,13 +735,9 @@ class LogStore:
                     continue
                 sql = (
                     "UPDATE qso_logs SET qth = ? "
-                    "WHERE TRIM(IFNULL(qth, '')) = '' AND ("
-                    "callsign = ? OR ("
-                    "INSTR(callsign, '/') > 0 AND "
-                    "RTRIM(SUBSTR(callsign, 1, INSTR(callsign, '/') - 1)) = ?"
-                    "))"
+                    "WHERE TRIM(IFNULL(qth, '')) = '' AND callsign = ?"
                 )
-                params: list[Any] = [place, callsign, callsign]
+                params: list[Any] = [place, callsign]
                 if skipped:
                     placeholders = ", ".join("?" for _ in skipped)
                     sql += f" AND id NOT IN ({placeholders})"
@@ -689,6 +745,25 @@ class LogStore:
                 cursor = connection.execute(sql, params)
                 updated += int(cursor.rowcount)
         return updated
+
+    def list_suffix_qths(self) -> list[tuple[str, str, int]]:
+        """Slash-suffixed callsigns that already have a QTH, with that QTH's count.
+
+        Empty QTH rows are omitted. The same callsign with two places is two rows.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT callsign, TRIM(qth) AS qth, COUNT(*) AS n
+                   FROM qso_logs
+                   WHERE INSTR(callsign, '/') > 0
+                     AND TRIM(IFNULL(qth, '')) != ''
+                   GROUP BY callsign, TRIM(qth)
+                   ORDER BY callsign, TRIM(qth)"""
+            ).fetchall()
+        return [
+            (str(row["callsign"]), str(row["qth"]), int(row["n"]))
+            for row in rows
+        ]
 
     def list_callsigns(self) -> list[tuple[str, int]]:
         """Return each logged callsign and how many QSO rows use it."""

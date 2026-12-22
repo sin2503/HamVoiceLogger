@@ -183,7 +183,7 @@ class LogStoreQsoTests(unittest.TestCase):
                 {" ja1yaa ": "東京都豊島区", "7L1ABC": "", "JL1ZZZ": "世田谷区"},
                 skip_ids={skip_id},
             )
-            self.assertEqual(filled, 2)
+            self.assertEqual(filled, 1)
             blank = store.get_qso(blank_id)
             kept = store.get_qso(kept_id)
             other = store.get_qso(other_id)
@@ -201,10 +201,103 @@ class LogStoreQsoTests(unittest.TestCase):
                 [row["callsign"] for row in listed],
                 ["JA1YAA/P", "JA1YAA", "JA1YAA", "JA1YAA"],
             )
-            self.assertEqual(portable["qth"], "東京都豊島区")
+            self.assertEqual(portable["qth"], "")
             self.assertEqual(other["qth"], "")
             self.assertEqual(other_portable["qth"], "")
             self.assertEqual(skipped["qth"], "")
+
+    def test_set_qth_keeps_slash_callsign_separate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            base_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA",
+                    "started_at": "2024-01-01T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "東京都豊島区",
+                }
+            )
+            portable_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-02T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "東京都豊島区",
+                }
+            )
+            mobile_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/1",
+                    "started_at": "2024-01-03T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "東京都豊島区",
+                }
+            )
+            self.assertEqual(
+                store.set_qth_for_exact_callsign("JA1YAA/P", "神奈川県箱根町"),
+                1,
+            )
+            groups = store.list_qth_groups_for_callsign("JA1YAA")
+            self.assertEqual(
+                [(row["callsign"], row["qth"], row["count"]) for row in groups],
+                [
+                    ("JA1YAA", "東京都豊島区", 1),
+                    ("JA1YAA/1", "東京都豊島区", 1),
+                    ("JA1YAA/P", "神奈川県箱根町", 1),
+                ],
+            )
+            base = store.get_qso(base_id)
+            portable = store.get_qso(portable_id)
+            mobile = store.get_qso(mobile_id)
+            assert base is not None and portable is not None and mobile is not None
+            self.assertEqual(base["callsign"], "JA1YAA")
+            self.assertEqual(base["qth"], "東京都豊島区")
+            self.assertEqual(portable["callsign"], "JA1YAA/P")
+            self.assertEqual(portable["qth"], "神奈川県箱根町")
+            self.assertEqual(mobile["callsign"], "JA1YAA/1")
+            self.assertEqual(mobile["qth"], "東京都豊島区")
+
+    def test_list_suffix_qths_skips_blank_and_splits_places(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA",
+                    "started_at": "2024-01-01T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "東京都豊島区",
+                }
+            )
+            store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-02T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "神奈川県箱根町",
+                }
+            )
+            store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-03T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "静岡県熱海市",
+                }
+            )
+            store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/1",
+                    "started_at": "2024-01-04T00:00:00+00:00",
+                    "mode": "FM",
+                }
+            )
+            self.assertEqual(
+                store.list_suffix_qths(),
+                [
+                    ("JA1YAA/P", "神奈川県箱根町", 1),
+                    ("JA1YAA/P", "静岡県熱海市", 1),
+                ],
+            )
 
 
 if __name__ == "__main__":

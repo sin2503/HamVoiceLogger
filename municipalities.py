@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import math
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -77,6 +78,25 @@ def find_municipality(pref: str, name: str) -> Municipality | None:
     for row in _catalog():
         if row.pref == wanted_pref and row.name == wanted_name:
             return row
+    return None
+
+
+def match_place_text(text: str) -> Municipality | None:
+    """Match a QTH string to one municipality when the place is unambiguous."""
+    query = unicodedata.normalize("NFKC", text or "").strip()
+    if not query:
+        return None
+    for row in _catalog():
+        if row.label == query:
+            return row
+    for pref in prefectures():
+        if query.startswith(pref):
+            found = find_municipality(pref, query[len(pref) :].strip())
+            if found is not None:
+                return found
+    hits = [row for row in _catalog() if row.name == query]
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 

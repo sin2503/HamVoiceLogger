@@ -95,12 +95,15 @@ from qth_lookup import (
     clear_google_maps_api_key,
     cached_qth_pins,
     clear_range_script,
+    geocode_gsi,
     google_maps_url,
     load_google_maps_api_key,
+    merge_map_pins,
     range_circle_script,
     load_qth_pins,
     render_google_maps_html,
     save_google_maps_api_key,
+    suffix_qth_pins,
     write_qth_map,
 )
 from decoder import (
@@ -140,6 +143,7 @@ _HISTORY_PAGE_SIZE = 300
 _MACOS_TIS: dict[str, Any] | None = None
 _MACOS_ROMAN_MODE = "com.apple.inputmethod.Roman"
 _MACOS_ABC_LAYOUT = "com.apple.keylayout.ABC"
+_MACOS_IME_BUSY = False
 
 
 def _macos_tis() -> dict[str, Any] | None:
@@ -150,11 +154,13 @@ def _macos_tis() -> dict[str, Any] | None:
     if _MACOS_TIS is not None:
         return _MACOS_TIS or None
     try:
-        hit = ctypes.cdll.LoadLibrary(
+        # PyDLL keeps the GIL. CDLL releases it, and TISSelectInputSource can
+        # wake the macOS input-method run loop and re-enter Tk without a thread state.
+        hit = ctypes.PyDLL(
             "/System/Library/Frameworks/Carbon.framework/Frameworks/"
             "HIToolbox.framework/HIToolbox"
         )
-        cf = ctypes.cdll.LoadLibrary(
+        cf = ctypes.PyDLL(
             "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
         )
 
@@ -309,15 +315,18 @@ def _macos_halfwidth_target(bundle_id: str) -> str:
 
 
 def _macos_select_input_source(source_id: str, *, enable: bool = False) -> bool:
-    if not source_id:
+    global _MACOS_IME_BUSY
+    if not source_id or _MACOS_IME_BUSY:
         return False
     apis = _macos_tis()
     if apis is None:
         return False
-    array = apis["create_list"](None, True)
-    if not array:
-        return False
+    _MACOS_IME_BUSY = True
+    array = None
     try:
+        array = apis["create_list"](None, True)
+        if not array:
+            return False
         for index in range(int(apis["array_count"](array))):
             source = apis["array_at"](array, index)
             if not source:
@@ -327,9 +336,11 @@ def _macos_select_input_source(source_id: str, *, enable: bool = False) -> bool:
             if enable:
                 apis["enable"](source)
             return int(apis["select"](source)) == 0
+        return False
     finally:
-        apis["release"](array)
-    return False
+        if array:
+            apis["release"](array)
+        _MACOS_IME_BUSY = False
 
 
 def _macos_force_halfwidth_input() -> str | None:
@@ -3948,7 +3959,9 @@ class VoiceLoggerApp:
                 "総務省のWeb-APIで市区町村を取得します。名前は保存せず、"
                 "取得済みのコールサインはキャッシュから使います。"
                 "/P や /1 は、スラッシュ以降を外して照会します。"
-                "一覧の右クリックから「QSO確認する」で、その局の交信を表示します。"
+                "QTHが入っている /P や /1 は、本体と距離が違うときだけ別のピンを出します。"
+                "一覧の右クリックから「QSO確認する」で交信を表示し、"
+                "「QTHを編集」で、/P や /1 がある行と無い行のQTHを分けて直せます。"
                 "設定の自分のQTHから、所在地までの距離を一覧に出します。"
                 "APIキーを保存すると、右にGoogleマップを表示します。"
             ),
@@ -3978,6 +3991,7 @@ class VoiceLoggerApp:
         filter_entry = ttk.Entry(
             filter_row, textvariable=self.qth_callsign_filter_var, width=16
         )
+        self.qth_callsign_filter_entry = filter_entry
         filter_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
         filter_entry.bind("<FocusIn>", self._force_qth_filter_halfwidth_ime)
         filter_entry.bind("<FocusOut>", self._restore_qth_filter_ime)
@@ -4091,7 +4105,7 @@ class VoiceLoggerApp:
         locations = {
             pin.callsign: pin.location
             for pin in pins
-            if pin.found and pin.location.strip()
+            if pin.found and pin.source != "qso" and "/" not in pin.callsign and pin.location.strip()
         }
         skip_ids = {
             qso_id
@@ -4112,6 +4126,20 @@ class VoiceLoggerApp:
     def _force_qth_filter_halfwidth_ime(self, _event: object | None = None) -> None:
         if self._qth_filter_ime_restore_id:
             return
+        self.root.after_idle(self._apply_qth_filter_halfwidth_ime)
+
+    def _apply_qth_filter_halfwidth_ime(self) -> None:
+        if self._qth_filter_ime_restore_id or self.close_requested:
+            return
+        entry = getattr(self, "qth_callsign_filter_entry", None)
+        if entry is None:
+            return
+        try:
+            focused = self.root.focus_get()
+        except tk.TclError:
+            return
+        if focused is not entry:
+            return
         previous = _macos_force_halfwidth_input()
         if previous:
             self._qth_filter_ime_restore_id = previous
@@ -4119,8 +4147,14 @@ class VoiceLoggerApp:
     def _restore_qth_filter_ime(self, _event: object | None = None) -> None:
         previous = self._qth_filter_ime_restore_id
         self._qth_filter_ime_restore_id = None
-        if previous:
+        if not previous:
+            return
+        if self.close_requested:
             _macos_select_input_source(previous)
+            return
+        self.root.after_idle(
+            lambda source_id=previous: _macos_select_input_source(source_id)
+        )
 
     def _qth_callsign_filter_text(self) -> str:
         if not hasattr(self, "qth_callsign_filter_var"):
@@ -4176,11 +4210,16 @@ class VoiceLoggerApp:
         if children:
             self.qth_tree.delete(*children)
         for pin in ordered:
-            source = "HamQTH" if pin.source == "hamqth" else "総務省"
+            if pin.source == "hamqth":
+                source = "HamQTH"
+            elif pin.source == "qso":
+                source = "交信QTH"
+            else:
+                source = "総務省"
             self.qth_tree.insert(
                 "",
                 "end",
-                iid=pin.callsign,
+                iid=pin.identity,
                 values=(
                     pin.callsign,
                     pin.location,
@@ -4225,8 +4264,27 @@ class VoiceLoggerApp:
             return None
         return place.latitude, place.longitude
 
+    def _suffix_map_pins(self, *, network: bool) -> list[QthPin]:
+        return suffix_qth_pins(
+            self.store.list_suffix_qths(),
+            cache=self.qth_cache,
+            geocode=geocode_gsi if network else None,
+        )
+
+    def _compose_map_pins(self, base_pins: list[QthPin], *, network: bool) -> list[QthPin]:
+        return merge_map_pins(
+            base_pins,
+            self._suffix_map_pins(network=network),
+            home=self._my_qth_point(),
+        )
+
+    def _refresh_qth_pins_if_ready(self) -> None:
+        if hasattr(self, "qth_tree"):
+            self._show_saved_qth_pins()
+
     def _show_saved_qth_pins(self) -> None:
-        pins, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
+        base, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
+        pins = self._compose_map_pins(base, network=False)
         self._fill_qth_tree(pins)
         if pending:
             self.qth_status_var.set(
@@ -4241,8 +4299,9 @@ class VoiceLoggerApp:
     def _show_qth_result(self, result: QthLoadResult) -> None:
         self._qth_loading = False
         self.qth_load_button.configure(state="normal")
-        self._fill_qth_tree([pin for pin in result.pins if pin.found])
-        filled = self._fill_empty_qth_from_pins(self._qth_pins)
+        base = [pin for pin in result.pins if pin.found]
+        filled = self._fill_empty_qth_from_pins(base)
+        self._fill_qth_tree(self._compose_map_pins(base, network=True))
         if filled:
             self._refresh_history()
         filled_note = (
@@ -4275,7 +4334,7 @@ class VoiceLoggerApp:
         signature = (
             key,
             tuple(
-                (pin.callsign, pin.location, pin.latitude, pin.longitude)
+                (pin.identity, pin.callsign, pin.location, pin.latitude, pin.longitude)
                 for pin in self._qth_pins
             ),
         )
@@ -4340,7 +4399,7 @@ class VoiceLoggerApp:
         if not wanted:
             return None
         for pin in self._qth_pins:
-            if pin.callsign == wanted:
+            if pin.identity == wanted:
                 return pin
         return None
 
@@ -4404,10 +4463,16 @@ class VoiceLoggerApp:
         if not iid:
             return "break"
         self.qth_tree.selection_set(iid)
+        pin = self._qth_pin_by_callsign(iid)
+        callsign = pin.callsign if pin is not None else iid
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(
             label="QSO確認する",
-            command=lambda callsign=iid: self._open_qth_qso_dialog(callsign),
+            command=lambda station=callsign: self._open_qth_qso_dialog(station),
+        )
+        menu.add_command(
+            label="QTHを編集",
+            command=lambda station=callsign: self._open_qth_edit_dialog(station),
         )
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -4509,6 +4574,186 @@ class VoiceLoggerApp:
         ttk.Button(actions, text="閉じる", command=window.destroy).pack(side="right")
         window.bind("<Escape>", lambda _event: window.destroy())
         window.protocol("WM_DELETE_WINDOW", window.destroy)
+
+    def _open_qth_edit_dialog(self, callsign: str) -> None:
+        """Edit QTH separately for the base callsign and each slash suffix."""
+        existing = getattr(self, "_qth_edit_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.destroy()
+            except tk.TclError:
+                pass
+        window = tk.Toplevel(self.root)
+        self._qth_edit_dialog = window
+        self._qth_edit_base = callsign
+        self._qth_edit_qth_var = tk.StringVar()
+        self._qth_edit_status_var = tk.StringVar(
+            value="行を選ぶと、そのコールサインのQTHを直せます。"
+        )
+        window.title(f"QTHを編集 — {callsign}")
+        window.transient(self.root)
+        window.resizable(True, True)
+        window.minsize(640, 360)
+        ttk.Label(
+            window,
+            text=(
+                f"{callsign} のQTHです。コールサインは変えません。"
+                "/P や /1 がある行と、無い行は別に保存します。"
+            ),
+            style="Muted.TLabel",
+            wraplength=600,
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(12, 6))
+        columns = ("callsign", "count", "qth")
+        headings = {
+            "callsign": "コールサイン",
+            "count": "件数",
+            "qth": "QTH",
+        }
+        widths = {
+            "callsign": 140,
+            "count": 70,
+            "qth": 280,
+        }
+        tree_frame = ttk.Frame(window, padding=(12, 0))
+        tree_frame.pack(fill="both", expand=True)
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=8)
+        self._qth_edit_tree = tree
+        for column in columns:
+            tree.heading(column, text=headings[column])
+            anchor = "e" if column == "count" else "w"
+            tree.column(
+                column, width=widths[column], minwidth=50, stretch=False, anchor=anchor
+            )
+        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        tree.bind("<<TreeviewSelect>>", self._load_qth_edit_selection)
+        form = ttk.Frame(window, padding=(12, 8, 12, 0))
+        form.pack(fill="x")
+        ttk.Label(form, text="QTH").grid(row=0, column=0, sticky="w")
+        qth_entry = ttk.Entry(form, textvariable=self._qth_edit_qth_var, width=36)
+        qth_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        qth_entry.bind("<Return>", lambda _event: self._save_qth_edit())
+        form.columnconfigure(1, weight=1)
+        ttk.Label(
+            window,
+            textvariable=self._qth_edit_status_var,
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=12, pady=(6, 0))
+        actions = ttk.Frame(window, padding=(12, 10, 12, 12))
+        actions.pack(fill="x")
+        ttk.Button(actions, text="閉じる", command=window.destroy).pack(side="right")
+        ttk.Button(actions, text="保存", command=self._save_qth_edit).pack(
+            side="right", padx=(0, 8)
+        )
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        self._reload_qth_edit_rows()
+
+    def _qth_edit_skip_ids(self) -> set[int]:
+        return {
+            qso_id
+            for qso_id in (self.active_qso_id, self.editing_qso_id)
+            if qso_id is not None
+        }
+
+    def _reload_qth_edit_rows(self, selected_id: str = "") -> None:
+        tree = getattr(self, "_qth_edit_tree", None)
+        if tree is None:
+            return
+        children = tree.get_children()
+        if children:
+            tree.delete(*children)
+        groups = self.store.list_qth_groups_for_callsign(self._qth_edit_base)
+        for group in groups:
+            exact = str(group.get("callsign") or "")
+            qth = "（混在）" if group.get("mixed") else str(group.get("qth") or "")
+            tree.insert(
+                "",
+                "end",
+                iid=exact,
+                values=(exact, group.get("count") or 0, qth),
+            )
+        if selected_id and tree.exists(selected_id):
+            tree.selection_set(selected_id)
+            tree.focus(selected_id)
+            tree.see(selected_id)
+            return
+        if groups:
+            first = str(groups[0].get("callsign") or "")
+            if first and tree.exists(first):
+                tree.selection_set(first)
+                tree.focus(first)
+
+    def _load_qth_edit_selection(self, _event: object | None = None) -> None:
+        tree = getattr(self, "_qth_edit_tree", None)
+        if tree is None:
+            return
+        selected = tree.selection()
+        if len(selected) != 1:
+            return
+        exact = selected[0]
+        groups = {
+            str(group.get("callsign") or ""): group
+            for group in self.store.list_qth_groups_for_callsign(self._qth_edit_base)
+        }
+        group = groups.get(exact)
+        if group is None:
+            return
+        self._qth_edit_qth_var.set("" if group.get("mixed") else str(group.get("qth") or ""))
+        if group.get("mixed"):
+            self._qth_edit_status_var.set(
+                f"{exact} のQTHが行ごとに違います。保存すると、このコールサインの行を同じQTHにします。"
+            )
+            return
+        self._qth_edit_status_var.set(
+            f"{exact} の行だけにQTHを保存します。コールサインは変わりません。"
+        )
+
+    def _save_qth_edit(self) -> None:
+        tree = getattr(self, "_qth_edit_tree", None)
+        window = getattr(self, "_qth_edit_dialog", None)
+        if tree is None or window is None:
+            return
+        selected = tree.selection()
+        if len(selected) != 1:
+            messagebox.showinfo(
+                "QTHを編集",
+                "直すコールサインを選んでください。",
+                parent=window,
+            )
+            return
+        exact = selected[0]
+        qth = self._qth_edit_qth_var.get().strip()
+        skip_ids = self._qth_edit_skip_ids()
+        try:
+            updated = self.store.set_qth_for_exact_callsign(
+                exact, qth, skip_ids=skip_ids
+            )
+        except Exception as exc:
+            messagebox.showerror("QTHを編集", str(exc), parent=window)
+            return
+        if updated == 0:
+            messagebox.showwarning(
+                "QTHを編集",
+                "保存できる行がありません。記録中か履歴で編集中の行は、先に終えてください。",
+                parent=window,
+            )
+            return
+        self._refresh_history()
+        self._refresh_candidate_history()
+        self._refresh_qth_pins_if_ready()
+        self._reload_qth_edit_rows(selected_id=exact)
+        skipped = ""
+        if skip_ids:
+            skipped = " 記録中か編集中の行は変えていません。"
+        self._qth_edit_status_var.set(f"{exact} のQTHを{updated}件保存しました。{skipped}")
+        self.status_var.set(f"{exact} のQTHを更新しました")
 
     def _open_qth_tree_in_google_maps(self, event: tk.Event) -> None:
         if self.qth_tree.identify_region(event.x, event.y) in {"heading", "separator"}:
@@ -4898,6 +5143,7 @@ class VoiceLoggerApp:
             return False
 
         self._clear_active_qso_ui()
+        self._refresh_qth_pins_if_ready()
         return True
 
     def _resolve_failed_qso_close(self, error: str) -> bool:
@@ -5592,6 +5838,7 @@ class VoiceLoggerApp:
         self._finish_history_edit_ui()
         self._refresh_history()
         self._refresh_candidate_history()
+        self._refresh_qth_pins_if_ready()
         self.status_var.set(f"QSO #{edited_id} を更新しました")
         if not quiet:
             messagebox.showinfo(

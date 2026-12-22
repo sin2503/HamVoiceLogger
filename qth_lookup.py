@@ -22,6 +22,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from municipalities import distance_km, format_distance, match_place_text
+
 
 # The portal returns 403 for a short application name. A browser User-Agent is accepted.
 _BROWSER_UA = (
@@ -48,10 +50,15 @@ class QthPin:
     longitude: float | None
     source: str
     qso_count: int = 0
+    pin_id: str = ""
 
     @property
     def found(self) -> bool:
-        return bool(self.location) and self.source in {"hamqth", "soumu"}
+        return bool(self.location) and self.source in {"hamqth", "soumu", "qso"}
+
+    @property
+    def identity(self) -> str:
+        return self.pin_id or self.callsign
 
 
 @dataclass(frozen=True)
@@ -264,6 +271,130 @@ def _normalize_callsign(value: str) -> str:
     return base.strip()
 
 
+def _place_cache_key(place: str) -> str:
+    text = unicodedata.normalize("NFKC", place or "").strip()
+    if not text:
+        return ""
+    return "PLACE:" + text
+
+
+def coordinates_for_qso_qth(
+    place: str,
+    *,
+    cache: QthCache | None = None,
+    geocode: Callable[[str], tuple[float, float] | None] | None = None,
+) -> tuple[float, float] | None:
+    """Place a QSO QTH. Local municipality and grid first; network only if asked."""
+    query = unicodedata.normalize("NFKC", place or "").strip()
+    if not query:
+        return None
+    municipality = match_place_text(query)
+    if municipality is not None:
+        return municipality.latitude, municipality.longitude
+    grid = maidenhead_center(query)
+    if grid is not None:
+        return grid
+    if cache is not None:
+        stored = cache.get_place(query)
+        if stored is not None:
+            return stored
+    if geocode is None:
+        return None
+    found = geocode(query)
+    if found is None:
+        return None
+    if cache is not None:
+        cache.put_place(query, found[0], found[1])
+    return found
+
+
+def suffix_qth_pins(
+    rows: list[tuple[str, str, int]],
+    *,
+    cache: QthCache | None = None,
+    geocode: Callable[[str], tuple[float, float] | None] | None = None,
+) -> list[QthPin]:
+    """Pins for slash-suffixed callsigns whose QTH is already known."""
+    pins: list[QthPin] = []
+    for raw_call, raw_place, count in rows:
+        callsign = unicodedata.normalize("NFKC", raw_call or "").strip().upper()
+        place = str(raw_place or "").strip()
+        if not callsign or "/" not in callsign or not place:
+            continue
+        coords = coordinates_for_qso_qth(place, cache=cache, geocode=geocode)
+        latitude = coords[0] if coords is not None else None
+        longitude = coords[1] if coords is not None else None
+        pins.append(
+            QthPin(
+                callsign,
+                place,
+                latitude,
+                longitude,
+                "qso",
+                int(count),
+                pin_id=f"{callsign}\t{place}",
+            )
+        )
+    return pins
+
+
+def _pin_distance_km(
+    pin: QthPin, home: tuple[float, float] | None
+) -> float | None:
+    if home is None or pin.latitude is None or pin.longitude is None:
+        return None
+    return distance_km(home[0], home[1], pin.latitude, pin.longitude)
+
+
+def suffix_pin_repeats_base(
+    base: QthPin,
+    suffix: QthPin,
+    home: tuple[float, float] | None = None,
+) -> bool:
+    """True when the portable pin is the same distance as the base callsign."""
+    base_km = _pin_distance_km(base, home)
+    suffix_km = _pin_distance_km(suffix, home)
+    if base_km is not None and suffix_km is not None:
+        return format_distance(base_km) == format_distance(suffix_km)
+    if (
+        base.latitude is not None
+        and suffix.latitude is not None
+        and base.longitude is not None
+        and suffix.longitude is not None
+    ):
+        return (
+            abs(base.latitude - suffix.latitude) < 1e-6
+            and abs(base.longitude - suffix.longitude) < 1e-6
+        )
+    base_place = base.location.strip()
+    return bool(base_place) and base_place == suffix.location.strip()
+
+
+def merge_map_pins(
+    base_pins: list[QthPin],
+    suffix_pins: list[QthPin],
+    *,
+    home: tuple[float, float] | None = None,
+) -> list[QthPin]:
+    """Base-station pins plus portable pins, ordered by callsign.
+
+    A ``/P`` or ``/1`` pin is omitted when its distance matches the base
+    callsign. Without an operator QTH, the same place is omitted instead.
+    """
+    bases = {pin.callsign: pin for pin in base_pins}
+    kept: list[QthPin] = []
+    for pin in suffix_pins:
+        base_call = pin.callsign.split("/", 1)[0]
+        base = bases.get(base_call)
+        if base is not None and suffix_pin_repeats_base(base, pin, home):
+            continue
+        kept.append(pin)
+    return sorted(
+        [*base_pins, *kept],
+        key=lambda pin: (pin.callsign, pin.location, pin.identity),
+    )
+
+
 class QthCache:
     """Persistent location cache. The table has no name column."""
 
@@ -313,6 +444,58 @@ class QthCache:
         if moment - fetched > ttl:
             return None
         return pin
+
+    def get_place(
+        self, place: str, *, now: datetime | None = None
+    ) -> tuple[float, float] | None:
+        """Coordinates remembered for one QTH text. The key is not a callsign."""
+        key = _place_cache_key(place)
+        if not key:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT latitude, longitude, fetched_at
+                   FROM qth_cache WHERE callsign = ?""",
+                (key,),
+            ).fetchone()
+        if row is None or row["latitude"] is None or row["longitude"] is None:
+            return None
+        moment = now or datetime.now().astimezone()
+        try:
+            fetched = datetime.fromisoformat(str(row["fetched_at"]))
+        except ValueError:
+            return None
+        if fetched.tzinfo is None:
+            fetched = fetched.astimezone()
+        if moment - fetched > _FOUND_TTL:
+            return None
+        return float(row["latitude"]), float(row["longitude"])
+
+    def put_place(
+        self,
+        place: str,
+        latitude: float,
+        longitude: float,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        key = _place_cache_key(place)
+        if not key:
+            return
+        moment = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO qth_cache
+                       (callsign, source, location, latitude, longitude, fetched_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(callsign) DO UPDATE SET
+                       source = excluded.source,
+                       location = excluded.location,
+                       latitude = excluded.latitude,
+                       longitude = excluded.longitude,
+                       fetched_at = excluded.fetched_at""",
+                (key, "qso", place.strip(), float(latitude), float(longitude), moment),
+            )
 
     def put(self, pin: QthPin, *, now: datetime | None = None) -> None:
         moment = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
@@ -557,6 +740,7 @@ def render_google_maps_html(pins: list[QthPin], api_key: str) -> str:
     """Maps JavaScript API page. Marker text is the callsign and place only."""
     points = [
         {
+            "id": pin.identity,
             "callsign": pin.callsign,
             "location": pin.location,
             "lat": pin.latitude,
@@ -639,7 +823,7 @@ function initMap() {{
       box.appendChild(document.createTextNode(pin.location));
       info.setContent(box);
       info.open({{ map, anchor: marker }});
-      window.__hvlSelectedPin = String(pin.callsign);
+      window.__hvlSelectedPin = String(pin.id || pin.callsign);
     }});
     bounds.extend(position);
     count += 1;
