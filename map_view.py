@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
+from collections.abc import Callable
 from typing import Any
 
 
@@ -87,13 +88,22 @@ def _install_map_mouse_guard() -> None:
 class EmbeddedMap:
     """Shows HTML over a Tk frame. Unavailable outside macOS WebKit."""
 
-    def __init__(self, host: tk.Misc, owner: tk.Misc) -> None:
+    def __init__(
+        self,
+        host: tk.Misc,
+        owner: tk.Misc,
+        on_pin_click: Callable[[str], None] | None = None,
+    ) -> None:
         self.host = host
         self.owner = owner
+        self._on_pin_click = on_pin_click
         self._html = ""
         self._loaded = False
         self._pending_script = ""
         self._after_id: str | None = None
+        self._pin_poll_id: str | None = None
+        self._pin_poll_busy = False
+        self._pending_pin = ""
         self._child: Any = None
         self._web: Any = None
         self._parent: Any = None
@@ -197,6 +207,8 @@ class EmbeddedMap:
             )
             self._loaded = True
             self._eval_pending()
+        if self._loaded:
+            self._start_pin_poll()
 
     def _host_ready(self) -> bool:
         try:
@@ -274,6 +286,79 @@ class EmbeddedMap:
         )
         return parent.convertRectToScreen_(content.convertRect_toView_(local, None))
 
+    def _start_pin_poll(self) -> None:
+        if self._pin_poll_id is not None or self._on_pin_click is None:
+            return
+        self._schedule_pin_poll()
+
+    def _schedule_pin_poll(self) -> None:
+        if self._pin_poll_id is not None:
+            return
+        try:
+            self._pin_poll_id = self.host.after(150, self._poll_pin)
+        except tk.TclError:
+            self._pin_poll_id = None
+
+    def _stop_pin_poll(self) -> None:
+        if self._pin_poll_id is None:
+            return
+        try:
+            self.host.after_cancel(self._pin_poll_id)
+        except tk.TclError:
+            pass
+        self._pin_poll_id = None
+        self._pin_poll_busy = False
+
+    def _poll_pin(self) -> None:
+        """Read the callsign left by a pin click. Tk asks; the page does not call in."""
+        self._pin_poll_id = None
+        pending = self._pending_pin
+        self._pending_pin = ""
+        if pending:
+            self._deliver_pin_click(pending)
+        if not self._html or self._web is None or not self._loaded:
+            return
+        try:
+            if self._child is None or not self._child.isVisible():
+                return
+        except Exception:
+            return
+        if self._pin_poll_busy:
+            self._schedule_pin_poll()
+            return
+        self._pin_poll_busy = True
+
+        def _done(result: object, _error: object) -> None:
+            self._pin_poll_busy = False
+            text = str(result or "").strip()
+            if text:
+                self._pending_pin = text
+                try:
+                    self._web.evaluateJavaScript_completionHandler_(
+                        "window.__hvlSelectedPin='';",
+                        lambda _result, _error: None,
+                    )
+                except Exception:
+                    pass
+
+        try:
+            self._web.evaluateJavaScript_completionHandler_(
+                "window.__hvlSelectedPin || ''",
+                _done,
+            )
+        except Exception:
+            self._pin_poll_busy = False
+        self._schedule_pin_poll()
+
+    def _deliver_pin_click(self, callsign: str) -> None:
+        callback = self._on_pin_click
+        if callback is None:
+            return
+        wanted = str(callsign or "").strip()
+        if not wanted:
+            return
+        callback(wanted)
+
     def pointer_is_over_map(self) -> bool:
         """True when the cursor is inside the map window, not the Tk list."""
         if self._child is None:
@@ -315,6 +400,7 @@ class EmbeddedMap:
         return self._allow_hide
 
     def _hide(self, _event: object = None) -> None:
+        self._stop_pin_poll()
         if self._after_id is not None:
             try:
                 self.host.after_cancel(self._after_id)
@@ -336,3 +422,4 @@ class EmbeddedMap:
         self._child = None
         self._web = None
         self._parent = None
+        self._pending_pin = ""

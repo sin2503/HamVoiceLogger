@@ -582,9 +582,10 @@ const pins = {payload};
 let map = null;
 let rangeCircle = null;
 let pendingRange = null;
-function showRange(lat, lng, radius) {{
+window.__hvlSelectedPin = "";
+function showRange(lat, lng, radius, fit) {{
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || !(radius >= 0)) return;
-  pendingRange = {{ lat: lat, lng: lng, radius: radius }};
+  pendingRange = {{ lat: lat, lng: lng, radius: radius, fit: fit !== false }};
   applyRange();
 }}
 function applyRange() {{
@@ -606,6 +607,7 @@ function applyRange() {{
     rangeCircle.setCenter(center);
     rangeCircle.setRadius(pendingRange.radius);
   }}
+  if (!pendingRange.fit) return;
   const circleBounds = rangeCircle.getBounds();
   if (circleBounds) map.fitBounds(circleBounds, 24);
 }}
@@ -637,6 +639,7 @@ function initMap() {{
       box.appendChild(document.createTextNode(pin.location));
       info.setContent(box);
       info.open({{ map, anchor: marker }});
+      window.__hvlSelectedPin = String(pin.callsign);
     }});
     bounds.extend(position);
     count += 1;
@@ -660,7 +663,13 @@ def _finite(value: float) -> bool:
     return math.isfinite(value)
 
 
-def range_circle_script(latitude: float, longitude: float, radius_meters: float) -> str:
+def range_circle_script(
+    latitude: float,
+    longitude: float,
+    radius_meters: float,
+    *,
+    fit: bool = True,
+) -> str:
     """JavaScript that draws one circle once the in-app map is ready.
 
     The page is not reloaded. Only numbers are inserted.
@@ -670,10 +679,11 @@ def range_circle_script(latitude: float, longitude: float, radius_meters: float)
     radius = float(radius_meters)
     if not (_finite(lat) and _finite(lng) and _finite(radius)) or radius < 0:
         return clear_range_script()
+    fit_js = "true" if fit else "false"
     return (
         "(function attempt(left){"
         "if(typeof showRange==='function'){"
-        f"showRange({lat:.6f},{lng:.6f},{radius:.1f});return;"
+        f"showRange({lat:.6f},{lng:.6f},{radius:.1f},{fit_js});return;"
         "}"
         "if(left>0)setTimeout(function(){attempt(left-1);},200);"
         "})(40);"

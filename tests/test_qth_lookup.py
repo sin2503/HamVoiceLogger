@@ -343,12 +343,15 @@ class MapPageTests(unittest.TestCase):
         self.assertIn("maps.googleapis.com/maps/api/js?key=AIzaTestKey123", html)
         self.assertIn("JA1ABC", html)
         self.assertIn("function showRange", html)
+        self.assertIn("window.__hvlSelectedPin = String(pin.callsign)", html)
         self.assertNotIn("<世田谷区>", html)
         self.assertNotIn("SECRET", html)
 
     def test_range_circle_script_contains_only_numbers(self) -> None:
         script = range_circle_script(35.726, 139.716, 12345.6)
-        self.assertIn("showRange(35.726000,139.716000,12345.6)", script)
+        self.assertIn("showRange(35.726000,139.716000,12345.6,true)", script)
+        kept = range_circle_script(35.726, 139.716, 12345.6, fit=False)
+        self.assertIn("showRange(35.726000,139.716000,12345.6,false)", kept)
         self.assertNotIn("JA1", script)
         self.assertIn("clearRange", clear_range_script())
 

@@ -1064,6 +1064,7 @@ class VoiceLoggerApp:
         self.store = LogStore()
         self.qth_cache = QthCache()
         self._qth_pins: list[QthPin] = []
+        self._qth_selecting_from_pin = False
         self._qth_filter_ime_restore_id: str | None = None
         self._qth_distance_nearest_first: bool | None = None
         self._qth_loading = False
@@ -3980,6 +3981,9 @@ class VoiceLoggerApp:
         filter_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
         filter_entry.bind("<FocusIn>", self._force_qth_filter_halfwidth_ime)
         filter_entry.bind("<FocusOut>", self._restore_qth_filter_ime)
+        ttk.Button(
+            filter_row, text="クリア", command=self._clear_qth_callsign_filter
+        ).pack(side="left", padx=(0, 6))
         self.qth_callsign_filter_var.trace_add(
             "write", self._on_qth_callsign_filter
         )
@@ -4041,7 +4045,9 @@ class VoiceLoggerApp:
             wraplength=360,
             justify="left",
         ).pack(anchor="nw", padx=16, pady=16)
-        self.embedded_map = EmbeddedMap(self.map_host, self.root)
+        self.embedded_map = EmbeddedMap(
+            self.map_host, self.root, on_pin_click=self._select_qth_from_map_pin
+        )
         self._show_saved_qth_pins()
 
     def _load_qth_map(self) -> None:
@@ -4141,6 +4147,11 @@ class VoiceLoggerApp:
                 self._qth_filter_normalizing = False
         self._paint_qth_tree()
         self._show_selected_qth_range()
+
+    def _clear_qth_callsign_filter(self) -> None:
+        """Empty the map callsign field and show the full list again."""
+        if self.qth_callsign_filter_var.get():
+            self.qth_callsign_filter_var.set("")
 
     def _fill_qth_tree(self, pins: list[QthPin]) -> None:
         self._qth_pins = list(pins)
@@ -4319,7 +4330,10 @@ class VoiceLoggerApp:
             self.embedded_map.run_script(clear_range_script())
             return
         meters = distance_km(home[0], home[1], pin.latitude, pin.longitude) * 1000.0
-        self.embedded_map.run_script(range_circle_script(home[0], home[1], meters))
+        fit = not self._qth_selecting_from_pin
+        self.embedded_map.run_script(
+            range_circle_script(home[0], home[1], meters, fit=fit)
+        )
 
     def _qth_pin_by_callsign(self, callsign: str) -> QthPin | None:
         wanted = str(callsign or "")
@@ -4344,6 +4358,25 @@ class VoiceLoggerApp:
             return
         self.qth_tree.selection_set(iid)
         self.qth_tree.focus(iid)
+
+    def _select_qth_from_map_pin(self, callsign: str) -> None:
+        """Select the list row for a pin clicked on the in-app map."""
+        wanted = str(callsign or "").strip()
+        if not wanted or self._qth_pin_by_callsign(wanted) is None:
+            return
+        if not self.qth_tree.exists(wanted) and hasattr(self, "qth_callsign_filter_var"):
+            if self.qth_callsign_filter_var.get():
+                self.qth_callsign_filter_var.set("")
+        if not self.qth_tree.exists(wanted):
+            return
+        self._qth_selecting_from_pin = True
+        try:
+            self.qth_tree.selection_set(wanted)
+            self.qth_tree.focus(wanted)
+            self.qth_tree.see(wanted)
+            self._show_selected_qth_range()
+        finally:
+            self._qth_selecting_from_pin = False
 
     def _open_qth_map(self) -> None:
         if not self._qth_pins:
