@@ -299,6 +299,33 @@ class LogStoreQsoTests(unittest.TestCase):
                 ],
             )
 
+    def test_set_qso_qth_changes_only_that_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            first_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-01T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "",
+                }
+            )
+            second_id = store.add_completed_qso(
+                {
+                    "callsign": "JA1YAA/P",
+                    "started_at": "2024-01-02T00:00:00+00:00",
+                    "mode": "FM",
+                    "qth": "静岡県熱海市",
+                }
+            )
+            store.set_qso_qth(first_id, " 神奈川県箱根町 ")
+            first = store.get_qso(first_id)
+            second = store.get_qso(second_id)
+            assert first is not None and second is not None
+            self.assertEqual(first["callsign"], "JA1YAA/P")
+            self.assertEqual(first["qth"], "神奈川県箱根町")
+            self.assertEqual(second["qth"], "静岡県熱海市")
+
 
 if __name__ == "__main__":
     unittest.main()

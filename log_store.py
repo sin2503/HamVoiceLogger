@@ -672,6 +672,16 @@ class LogStore:
             cursor = connection.execute(sql, params)
             return int(cursor.rowcount)
 
+    def set_qso_qth(self, qso_id: int, qth: str) -> None:
+        """Write QTH on one QSO. Other columns stay unchanged."""
+        if self.get_qso(qso_id) is None:
+            raise ValueError("QSO was not found")
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE qso_logs SET qth = ? WHERE id = ?",
+                (str(qth or "").strip(), int(qso_id)),
+            )
+
     def search_qsos(
         self,
         query: str = "",

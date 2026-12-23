@@ -3960,8 +3960,8 @@ class VoiceLoggerApp:
                 "取得済みのコールサインはキャッシュから使います。"
                 "/P や /1 は、スラッシュ以降を外して照会します。"
                 "QTHが入っている /P や /1 は、本体と距離が違うときだけ別のピンを出します。"
-                "一覧の右クリックから「QSO確認する」で交信を表示し、"
-                "「QTHを編集」で、/P や /1 がある行と無い行のQTHを分けて直せます。"
+                "一覧の右クリックから「QSO確認する」で交信を表示し、その画面でもQTHを直せます。"
+                "「QTHを編集」では、/P や /1 がある行と無い行のQTHを分けて直せます。"
                 "設定の自分のQTHから、所在地までの距離を一覧に出します。"
                 "APIキーを保存すると、右にGoogleマップを表示します。"
             ),
@@ -4490,90 +4490,202 @@ class VoiceLoggerApp:
                     existing.destroy()
             except tk.TclError:
                 pass
-        rows = self.store.list_qsos_for_callsign(callsign)
         window = tk.Toplevel(self.root)
         self._qth_qso_dialog = window
+        self._qth_qso_base = callsign
+        self._qth_qso_qth_var = tk.StringVar()
+        self._qth_qso_status_var = tk.StringVar(
+            value="行を選ぶと、その交信のQTHを登録・編集できます。"
+        )
         window.title(f"QSO確認 — {callsign}")
         window.transient(self.root)
         window.resizable(True, True)
-        window.minsize(760, 320)
-        count = len(rows)
-        summary = (
-            f"{callsign} のQSO {count}件（/P などの付記も含みます）"
-            if count
-            else f"{callsign} のQSOはありません"
-        )
-        ttk.Label(window, text=summary, style="Muted.TLabel").pack(
+        window.minsize(760, 400)
+        self._qth_qso_summary_var = tk.StringVar()
+        ttk.Label(window, textvariable=self._qth_qso_summary_var, style="Muted.TLabel").pack(
             anchor="w", padx=12, pady=(12, 6)
         )
-        if rows:
-            columns = (
-                "started_at",
-                "callsign",
-                "mode",
-                "frequency",
-                "received_report",
-                "sent_report",
-                "qth",
-                "operator_name",
+        columns = (
+            "started_at",
+            "callsign",
+            "mode",
+            "frequency",
+            "received_report",
+            "sent_report",
+            "qth",
+            "operator_name",
+        )
+        headings = {
+            "started_at": "開始",
+            "callsign": "コールサイン",
+            "mode": "モード",
+            "frequency": "周波数",
+            "received_report": "相手レポート",
+            "sent_report": "自分レポート",
+            "qth": "QTH",
+            "operator_name": "名前",
+        }
+        widths = {
+            "started_at": 160,
+            "callsign": 120,
+            "mode": 70,
+            "frequency": 90,
+            "received_report": 100,
+            "sent_report": 100,
+            "qth": 140,
+            "operator_name": 110,
+        }
+        tree_frame = ttk.Frame(window, padding=(12, 0))
+        tree_frame.pack(fill="both", expand=True)
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(
+            tree_frame, columns=columns, show="headings", height=12
+        )
+        self._qth_qso_tree = tree
+        for column in columns:
+            tree.heading(column, text=headings[column])
+            tree.column(
+                column, width=widths[column], minwidth=50, stretch=False
             )
-            headings = {
-                "started_at": "開始",
-                "callsign": "コールサイン",
-                "mode": "モード",
-                "frequency": "周波数",
-                "received_report": "相手レポート",
-                "sent_report": "自分レポート",
-                "qth": "QTH",
-                "operator_name": "名前",
-            }
-            widths = {
-                "started_at": 160,
-                "callsign": 120,
-                "mode": 70,
-                "frequency": 90,
-                "received_report": 100,
-                "sent_report": 100,
-                "qth": 140,
-                "operator_name": 110,
-            }
-            tree_frame = ttk.Frame(window, padding=(12, 0))
-            tree_frame.pack(fill="both", expand=True)
-            tree_frame.columnconfigure(0, weight=1)
-            tree_frame.rowconfigure(0, weight=1)
-            tree = ttk.Treeview(
-                tree_frame, columns=columns, show="headings", height=12
-            )
-            for column in columns:
-                tree.heading(column, text=headings[column])
-                tree.column(
-                    column, width=widths[column], minwidth=50, stretch=False
-                )
-            scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-            tree.configure(yscrollcommand=scrollbar.set)
-            tree.grid(row=0, column=0, sticky="nsew")
-            scrollbar.grid(row=0, column=1, sticky="ns")
-            for row in rows:
-                tree.insert(
-                    "",
-                    "end",
-                    iid=str(row.get("id") or ""),
-                    values=(
-                        self._format_time(row.get("started_at")),
-                        row.get("callsign") or "",
-                        row.get("mode") or "",
-                        row.get("frequency") or "",
-                        row.get("received_report") or "",
-                        row.get("sent_report") or "",
-                        row.get("qth") or "",
-                        row.get("operator_name") or "",
-                    ),
-                )
+        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        tree.bind("<<TreeviewSelect>>", self._load_qth_qso_selection)
+        form = ttk.Frame(window, padding=(12, 8, 12, 0))
+        form.pack(fill="x")
+        ttk.Label(form, text="QTH").grid(row=0, column=0, sticky="w")
+        qth_entry = ttk.Entry(form, textvariable=self._qth_qso_qth_var, width=36)
+        qth_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        qth_entry.bind("<Return>", lambda _event: self._save_qth_qso())
+        form.columnconfigure(1, weight=1)
+        ttk.Label(
+            window,
+            textvariable=self._qth_qso_status_var,
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=12, pady=(6, 0))
         actions = ttk.Frame(window, padding=(12, 10, 12, 12))
         actions.pack(fill="x")
         ttk.Button(actions, text="閉じる", command=window.destroy).pack(side="right")
+        ttk.Button(actions, text="QTHを保存", command=self._save_qth_qso).pack(
+            side="right", padx=(0, 8)
+        )
         window.bind("<Escape>", lambda _event: window.destroy())
         window.protocol("WM_DELETE_WINDOW", window.destroy)
+        self._reload_qth_qso_rows()
+
+    def _reload_qth_qso_rows(self, selected_id: str = "") -> None:
+        tree = getattr(self, "_qth_qso_tree", None)
+        if tree is None:
+            return
+        children = tree.get_children()
+        if children:
+            tree.delete(*children)
+        rows = self.store.list_qsos_for_callsign(self._qth_qso_base)
+        count = len(rows)
+        self._qth_qso_summary_var.set(
+            f"{self._qth_qso_base} のQSO {count}件（/P などの付記も含みます）"
+            if count
+            else f"{self._qth_qso_base} のQSOはありません"
+        )
+        for row in rows:
+            tree.insert(
+                "",
+                "end",
+                iid=str(row.get("id") or ""),
+                values=(
+                    self._format_time(row.get("started_at")),
+                    row.get("callsign") or "",
+                    row.get("mode") or "",
+                    row.get("frequency") or "",
+                    row.get("received_report") or "",
+                    row.get("sent_report") or "",
+                    row.get("qth") or "",
+                    row.get("operator_name") or "",
+                ),
+            )
+        if selected_id and tree.exists(selected_id):
+            tree.selection_set(selected_id)
+            tree.focus(selected_id)
+            tree.see(selected_id)
+            return
+        if rows:
+            first = str(rows[0].get("id") or "")
+            if first and tree.exists(first):
+                tree.selection_set(first)
+                tree.focus(first)
+
+    def _load_qth_qso_selection(self, _event: object | None = None) -> None:
+        tree = getattr(self, "_qth_qso_tree", None)
+        if tree is None:
+            return
+        selected = tree.selection()
+        if len(selected) != 1:
+            return
+        try:
+            row = self.store.get_qso(int(selected[0]))
+        except (TypeError, ValueError):
+            return
+        if row is None:
+            return
+        self._qth_qso_qth_var.set(row.get("qth") or "")
+        callsign = row.get("callsign") or ""
+        self._qth_qso_status_var.set(
+            f"{callsign} のこの交信だけにQTHを保存します。コールサインは変わりません。"
+        )
+
+    def _save_qth_qso(self) -> None:
+        tree = getattr(self, "_qth_qso_tree", None)
+        window = getattr(self, "_qth_qso_dialog", None)
+        if tree is None or window is None:
+            return
+        selected = tree.selection()
+        if len(selected) != 1:
+            messagebox.showinfo(
+                "QSO確認",
+                "QTHを入れる行を選んでください。",
+                parent=window,
+            )
+            return
+        iid = selected[0]
+        if self.active_qso_id is not None and str(self.active_qso_id) == iid:
+            messagebox.showwarning(
+                "QSO確認",
+                "記録中のQSOは、この画面からは直せません。",
+                parent=window,
+            )
+            return
+        if self.editing_qso_id is not None and str(self.editing_qso_id) == iid:
+            messagebox.showwarning(
+                "QSO確認",
+                "履歴で編集中のQSOは、先に編集を終えてください。",
+                parent=window,
+            )
+            return
+        qth = self._qth_qso_qth_var.get().strip()
+        try:
+            self.store.set_qso_qth(int(iid), qth)
+        except Exception as exc:
+            messagebox.showerror("QSO確認", str(exc), parent=window)
+            return
+        self._refresh_history()
+        self._refresh_candidate_history()
+        self._refresh_qth_pins_if_ready()
+        edit_tree = getattr(self, "_qth_edit_tree", None)
+        edit_dialog = getattr(self, "_qth_edit_dialog", None)
+        if (
+            edit_tree is not None
+            and edit_dialog is not None
+            and edit_dialog.winfo_exists()
+        ):
+            selected_edit = edit_tree.selection()
+            self._reload_qth_edit_rows(
+                selected_id=selected_edit[0] if selected_edit else ""
+            )
+        self._reload_qth_qso_rows(selected_id=iid)
+        self._qth_qso_status_var.set(f"QSO #{iid} のQTHを保存しました。")
+        self.status_var.set(f"QSO #{iid} のQTHを更新しました")
 
     def _open_qth_edit_dialog(self, callsign: str) -> None:
         """Edit QTH separately for the base callsign and each slash suffix."""
