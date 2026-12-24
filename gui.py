@@ -94,6 +94,7 @@ from qth_lookup import (
     QthPin,
     clear_google_maps_api_key,
     cached_qth_pins,
+    fill_missing_pin_coordinates,
     clear_range_script,
     geocode_gsi,
     google_maps_url,
@@ -4284,6 +4285,7 @@ class VoiceLoggerApp:
 
     def _show_saved_qth_pins(self) -> None:
         base, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
+        base = fill_missing_pin_coordinates(base, self.qth_cache)
         pins = self._compose_map_pins(base, network=False)
         self._fill_qth_tree(pins)
         if pending:

@@ -21,6 +21,7 @@ from qth_lookup import (
     google_maps_url,
     load_google_maps_api_key,
     cached_qth_pins,
+    fill_missing_pin_coordinates,
     load_qth_pins,
     maidenhead_center,
     merge_map_pins,
@@ -331,6 +332,42 @@ class CacheTests(unittest.TestCase):
                 pause_seconds=0,
             )
             self.assertEqual(calls["soumu"], 1)
+
+    def test_hamqth_english_qth_without_a_grid_gets_local_coordinates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            result = load_qth_pins(
+                [("JE1HXZ", 1)],
+                cache,
+                hamqth_lookup=lambda callsign: {
+                    "qth": "Kumagaya-city Saitama",
+                    "gridsquare": "",
+                },
+                fetch_soumu=lambda callsign: (_ for _ in ()).throw(AssertionError(callsign)),
+                geocode=lambda place: (_ for _ in ()).throw(AssertionError(place)),
+                pause_seconds=0,
+            )
+            pin = result.pins[0]
+            self.assertEqual(pin.location, "Kumagaya-city Saitama")
+            self.assertIsNotNone(pin.latitude)
+            self.assertIsNotNone(pin.longitude)
+            stored = cache.get("JE1HXZ")
+            assert stored is not None
+            self.assertEqual(stored.latitude, pin.latitude)
+
+    def test_saved_english_qth_gets_coordinates_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth_cache.sqlite3")
+            cache.put(QthPin("JE1JAC", "Itabashi-ku Tokyo", None, None, "hamqth", 1))
+            pins, pending = cached_qth_pins([("JE1JAC", 1)], cache)
+            self.assertEqual(pending, 0)
+            self.assertIsNone(pins[0].latitude)
+            filled = fill_missing_pin_coordinates(pins, cache)
+            self.assertIsNotNone(filled[0].latitude)
+            stored = cache.get("JE1JAC")
+            assert stored is not None
+            self.assertEqual(stored.location, "Itabashi-ku Tokyo")
+            self.assertEqual(stored.latitude, filled[0].latitude)
 
 
 class _MemoryKeyring(KeyringBackend):

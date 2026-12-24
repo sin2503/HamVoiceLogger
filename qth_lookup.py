@@ -22,6 +22,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from english_qth import match_english_qth
 from municipalities import distance_km, format_distance, match_place_text
 
 
@@ -284,11 +285,11 @@ def coordinates_for_qso_qth(
     cache: QthCache | None = None,
     geocode: Callable[[str], tuple[float, float] | None] | None = None,
 ) -> tuple[float, float] | None:
-    """Place a QSO QTH. Local municipality and grid first; network only if asked."""
+    """Place a QSO QTH. Local municipality, English QTH, and grid first."""
     query = unicodedata.normalize("NFKC", place or "").strip()
     if not query:
         return None
-    municipality = match_place_text(query)
+    municipality = match_place_text(query) or match_english_qth(query)
     if municipality is not None:
         return municipality.latitude, municipality.longitude
     grid = maidenhead_center(query)
@@ -570,6 +571,32 @@ def cached_qth_pins(
     return pins, pending
 
 
+def fill_missing_pin_coordinates(
+    pins: list[QthPin],
+    cache: QthCache,
+    *,
+    now: datetime | None = None,
+) -> list[QthPin]:
+    """Fill coordinates for saved places that the local lists can resolve."""
+    filled: list[QthPin] = []
+    for pin in pins:
+        if pin.location and (pin.latitude is None or pin.longitude is None):
+            coords = coordinates_for_qso_qth(pin.location, cache=cache)
+            if coords is not None:
+                pin = QthPin(
+                    pin.callsign,
+                    pin.location,
+                    coords[0],
+                    coords[1],
+                    pin.source,
+                    pin.qso_count,
+                    pin.pin_id,
+                )
+                cache.put(pin, now=now)
+        filled.append(pin)
+    return filled
+
+
 def load_qth_pins(
     callsigns: list[tuple[str, int]],
     cache: QthCache,
@@ -665,11 +692,13 @@ def load_qth_pins(
                     location = ""
 
         if location and latitude is None:
-            try:
-                coords = geocode(location)
-            except Exception:
-                coords = None
-            pause()
+            coords = coordinates_for_qso_qth(location)
+            if coords is None:
+                try:
+                    coords = geocode(location)
+                except Exception:
+                    coords = None
+                pause()
             if coords is not None:
                 latitude, longitude = coords
 
