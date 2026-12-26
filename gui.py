@@ -97,9 +97,13 @@ from qth_lookup import (
     fill_missing_pin_coordinates,
     clear_range_script,
     geocode_gsi,
+    geocode_overseas_qth,
     google_maps_url,
+    is_japan_callsign,
     load_google_maps_api_key,
     merge_map_pins,
+    pins_with_log_grids,
+    pins_with_overseas_qth,
     range_circle_script,
     load_qth_pins,
     render_google_maps_html,
@@ -1080,6 +1084,8 @@ class VoiceLoggerApp:
         self._qth_filter_ime_restore_id: str | None = None
         self._qth_distance_nearest_first: bool | None = None
         self._qth_loading = False
+        self._overseas_qth_loading = False
+        self._overseas_qth_misses: set[str] = set()
         self._embedded_map_key: tuple[object, ...] | None = None
         self.active_qso_id: int | None = None
         self.editing_qso_id: int | None = None
@@ -3957,7 +3963,11 @@ class VoiceLoggerApp:
             tab,
             text=(
                 "HamQTHのグリッドかQTHを優先します。取れない局だけ、"
-                "総務省のWeb-APIで市区町村を取得します。名前は保存せず、"
+                "総務省のWeb-APIで市区町村を取得します。"
+                "国内以外でHamQTHに所在地が無い局は、交信に入力したQTHからピンを置きます。"
+                "国内のピンはそのままです。"
+                "どちらにも無く、交信にグリッドがある局は、そのグリッドの中心に出します。"
+                "名前は保存せず、"
                 "取得済みのコールサインはキャッシュから使います。"
                 "/P や /1 は、スラッシュ以降を外して照会します。"
                 "QTHが入っている /P や /1 は、本体と距離が違うときだけ別のピンを出します。"
@@ -4097,6 +4107,7 @@ class VoiceLoggerApp:
                     ("qth_progress", (done, total, callsign))
                 ),
             )
+            self._warm_overseas_qth_places(result.pins)
             self.events.put(("qth_result", result))
         except Exception as exc:
             self.events.put(("qth_error", str(exc)))
@@ -4215,6 +4226,8 @@ class VoiceLoggerApp:
                 source = "HamQTH"
             elif pin.source == "qso":
                 source = "交信QTH"
+            elif pin.source == "grid":
+                source = "交信グリッド"
             else:
                 source = "総務省"
             self.qth_tree.insert(
@@ -4270,7 +4283,77 @@ class VoiceLoggerApp:
             self.store.list_suffix_qths(),
             cache=self.qth_cache,
             geocode=geocode_gsi if network else None,
+            overseas_geocode=geocode_overseas_qth if network else None,
         )
+
+    def _base_map_pins(self, pins: list[QthPin]) -> list[QthPin]:
+        pins = pins_with_overseas_qth(
+            pins,
+            self.store.list_callsigns(),
+            self.store.list_base_places(),
+            self.qth_cache,
+        )
+        return pins_with_log_grids(
+            pins, self.store.list_callsigns(), self.store.list_base_grids()
+        )
+
+    def _overseas_places_to_geocode(self, pins: list[QthPin]) -> list[str]:
+        placed = {
+            pin.callsign: pin
+            for pin in pins
+            if pin.latitude is not None
+            and pin.longitude is not None
+            and pin.source in {"hamqth", "soumu"}
+        }
+        needed: list[str] = []
+        seen: set[str] = set()
+        for callsign, qth in self.store.list_base_places().items():
+            if is_japan_callsign(callsign) or callsign in placed:
+                continue
+            if qth in seen or qth in self._overseas_qth_misses:
+                continue
+            if self.qth_cache.get_place(qth) is not None:
+                continue
+            seen.add(qth)
+            needed.append(qth)
+        for callsign, qth, _count in self.store.list_suffix_qths():
+            if is_japan_callsign(callsign) or not qth.strip():
+                continue
+            place = qth.strip()
+            if place in seen or place in self._overseas_qth_misses:
+                continue
+            if self.qth_cache.get_place(place) is not None:
+                continue
+            seen.add(place)
+            needed.append(place)
+        return needed
+
+    def _warm_overseas_qth_places(self, pins: list[QthPin]) -> None:
+        for place in self._overseas_places_to_geocode(pins):
+            found = geocode_overseas_qth(place)
+            if found is None:
+                self._overseas_qth_misses.add(place)
+                continue
+            self.qth_cache.put_place(place, found[0], found[1])
+
+    def _schedule_overseas_qth_geocode(self, pins: list[QthPin]) -> None:
+        if self._qth_loading or self._overseas_qth_loading:
+            return
+        if not self._overseas_places_to_geocode(pins):
+            return
+        self._overseas_qth_loading = True
+        threading.Thread(
+            target=self._perform_overseas_qth_geocode,
+            args=(pins,),
+            daemon=True,
+        ).start()
+
+    def _perform_overseas_qth_geocode(self, pins: list[QthPin]) -> None:
+        try:
+            self._warm_overseas_qth_places(pins)
+            self.events.put(("overseas_qth_ready", None))
+        except Exception as exc:
+            self.events.put(("overseas_qth_error", str(exc)))
 
     def _compose_map_pins(self, base_pins: list[QthPin], *, network: bool) -> list[QthPin]:
         return merge_map_pins(
@@ -4286,8 +4369,10 @@ class VoiceLoggerApp:
     def _show_saved_qth_pins(self) -> None:
         base, pending = cached_qth_pins(self.store.list_callsigns(), self.qth_cache)
         base = fill_missing_pin_coordinates(base, self.qth_cache)
+        base = self._base_map_pins(base)
         pins = self._compose_map_pins(base, network=False)
         self._fill_qth_tree(pins)
+        self._schedule_overseas_qth_geocode(base)
         if pending:
             self.qth_status_var.set(
                 f"所在地 {len(pins)}件（保存済み）。未取得 {pending}件は「QTH読み込み」"
@@ -4302,6 +4387,7 @@ class VoiceLoggerApp:
         self._qth_loading = False
         self.qth_load_button.configure(state="normal")
         base = [pin for pin in result.pins if pin.found]
+        base = self._base_map_pins(base)
         filled = self._fill_empty_qth_from_pins(base)
         self._fill_qth_tree(self._compose_map_pins(base, network=True))
         if filled:
@@ -4950,6 +5036,12 @@ class VoiceLoggerApp:
                         self.qth_load_button.configure(state="normal")
                         self.qth_status_var.set("所在地を取得できませんでした")
                         messagebox.showerror("QTH読み込み", str(payload), parent=self.root)
+                    elif event == "overseas_qth_ready":
+                        self._overseas_qth_loading = False
+                        if not self._qth_loading:
+                            self._show_saved_qth_pins()
+                    elif event == "overseas_qth_error":
+                        self._overseas_qth_loading = False
                     elif event == "level":
                         level_update = True
                         if payload is None:

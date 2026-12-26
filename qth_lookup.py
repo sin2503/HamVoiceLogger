@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -33,10 +35,18 @@ _BROWSER_UA = (
 )
 _SOUMU_LIST = "https://www.tele.soumu.go.jp/musen/list"
 _GSI_SEARCH = "https://msearch.gsi.go.jp/address-search/AddressSearch"
+_NOMINATIM_SEARCH = "https://nominatim.openstreetmap.org/search"
+_NOMINATIM_UA = "HAMVoiceLogger/0.6 (local amateur radio log)"
 _FOUND_TTL = timedelta(days=90)
 _MISS_TTL = timedelta(days=14)
 _PAGE_SIZE = 100
 _MAX_PAGES = 3
+_JAPAN_CALL = re.compile(r"^(?:[78][J-N]|J[A-S])\d")
+_CJK_CITY = re.compile(r"[\u4e00-\u9fff]{1,16}市")
+_ENGLISH_CITY = re.compile(r"\b([A-Za-z][A-Za-z .'-]{0,40}?\s+City)\b", re.IGNORECASE)
+_JAPAN_PLACE = re.compile(r"日本|にほん|Japan", re.IGNORECASE)
+_nominatim_lock = threading.Lock()
+_nominatim_last = 0.0
 
 
 class QthLookupError(RuntimeError):
@@ -55,7 +65,7 @@ class QthPin:
 
     @property
     def found(self) -> bool:
-        return bool(self.location) and self.source in {"hamqth", "soumu", "qso"}
+        return bool(self.location) and self.source in {"hamqth", "soumu", "qso", "grid"}
 
     @property
     def identity(self) -> str:
@@ -272,6 +282,11 @@ def _normalize_callsign(value: str) -> str:
     return base.strip()
 
 
+def is_japan_callsign(callsign: str) -> bool:
+    """True for a Japanese amateur prefix. ``JT`` is not Japan."""
+    return _JAPAN_CALL.match(_normalize_callsign(callsign)) is not None
+
+
 def _place_cache_key(place: str) -> str:
     text = unicodedata.normalize("NFKC", place or "").strip()
     if not text:
@@ -309,11 +324,122 @@ def coordinates_for_qso_qth(
     return found
 
 
+def overseas_geocode_queries(place: str) -> list[str]:
+    """Search texts for an overseas QTH, city name before the raw line."""
+    query = unicodedata.normalize("NFKC", place or "").strip()
+    if not query:
+        return []
+    found: list[str] = []
+
+    def add(text: str) -> None:
+        cleaned = re.sub(r"\s+", " ", text).strip(" ,，、")
+        if cleaned and cleaned not in found:
+            found.append(cleaned)
+
+    for city in _CJK_CITY.findall(query):
+        add(city)
+    for match in _ENGLISH_CITY.finditer(query):
+        add(match.group(1))
+    add(query)
+    add(re.sub(r"[,，、;/]+", " ", query))
+    return found
+
+
+def _pause_nominatim() -> None:
+    global _nominatim_last
+    with _nominatim_lock:
+        wait = 1.05 - (time.monotonic() - _nominatim_last)
+        if wait > 0:
+            time.sleep(wait)
+        _nominatim_last = time.monotonic()
+
+
+def geocode_nominatim(
+    place: str,
+    *,
+    opener: Callable[..., Any] = urlopen,
+    timeout: float = 15,
+) -> tuple[float, float] | None:
+    """Geocode one overseas place name. Japanese hits are dropped."""
+    query = place.strip()
+    if not query:
+        return None
+    _pause_nominatim()
+    params = urlencode(
+        {"format": "json", "limit": 1, "addressdetails": 1, "q": query}
+    )
+    request = Request(
+        f"{_NOMINATIM_SEARCH}?{params}",
+        headers={"User-Agent": _NOMINATIM_UA, "Accept": "application/json"},
+    )
+    try:
+        with opener(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return None
+    hit = payload[0]
+    address = hit.get("address") if isinstance(hit.get("address"), dict) else {}
+    country = str(address.get("country_code") or "").strip().lower()
+    if country == "jp" and _JAPAN_PLACE.search(query) is None:
+        return None
+    try:
+        latitude = float(hit.get("lat"))
+        longitude = float(hit.get("lon"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return None
+    return latitude, longitude
+
+
+def geocode_overseas_qth(
+    place: str,
+    *,
+    geocode: Callable[[str], tuple[float, float] | None] = geocode_nominatim,
+) -> tuple[float, float] | None:
+    """Resolve an overseas QTH without the Japanese address search."""
+    for query in overseas_geocode_queries(place):
+        found = geocode(query)
+        if found is not None:
+            return found
+    return None
+
+
+def coordinates_for_overseas_qth(
+    place: str,
+    *,
+    cache: QthCache | None = None,
+    geocode: Callable[[str], tuple[float, float] | None] | None = None,
+) -> tuple[float, float] | None:
+    """Place an overseas QTH. Japanese municipality matching is not used."""
+    query = unicodedata.normalize("NFKC", place or "").strip()
+    if not query:
+        return None
+    grid = maidenhead_center(query)
+    if grid is not None:
+        return grid
+    if cache is not None:
+        stored = cache.get_place(query)
+        if stored is not None:
+            return stored
+    if geocode is None:
+        return None
+    found = geocode(query)
+    if found is None:
+        return None
+    if cache is not None:
+        cache.put_place(query, found[0], found[1])
+    return found
+
+
 def suffix_qth_pins(
     rows: list[tuple[str, str, int]],
     *,
     cache: QthCache | None = None,
     geocode: Callable[[str], tuple[float, float] | None] | None = None,
+    overseas_geocode: Callable[[str], tuple[float, float] | None] | None = None,
 ) -> list[QthPin]:
     """Pins for slash-suffixed callsigns whose QTH is already known."""
     pins: list[QthPin] = []
@@ -322,7 +448,12 @@ def suffix_qth_pins(
         place = str(raw_place or "").strip()
         if not callsign or "/" not in callsign or not place:
             continue
-        coords = coordinates_for_qso_qth(place, cache=cache, geocode=geocode)
+        if is_japan_callsign(callsign):
+            coords = coordinates_for_qso_qth(place, cache=cache, geocode=geocode)
+        else:
+            coords = coordinates_for_overseas_qth(
+                place, cache=cache, geocode=overseas_geocode
+            )
         latitude = coords[0] if coords is not None else None
         longitude = coords[1] if coords is not None else None
         pins.append(
@@ -571,6 +702,96 @@ def cached_qth_pins(
     return pins, pending
 
 
+def pins_with_log_grids(
+    pins: list[QthPin],
+    callsigns: list[tuple[str, int]],
+    grids: dict[str, tuple[str, str]],
+) -> list[QthPin]:
+    """Place logged stations from the QSO grid when lookup left no pin."""
+    counts: dict[str, int] = {}
+    for raw, count in callsigns:
+        callsign = _normalize_callsign(raw)
+        if callsign:
+            counts[callsign] = counts.get(callsign, 0) + int(count)
+    placed = {pin.callsign: pin for pin in pins}
+    for callsign, pin in list(placed.items()):
+        if pin.latitude is not None and pin.longitude is not None:
+            continue
+        grid, _qth = grids.get(callsign, ("", ""))
+        center = maidenhead_center(grid)
+        if center is None:
+            continue
+        placed[callsign] = QthPin(
+            pin.callsign,
+            pin.location,
+            center[0],
+            center[1],
+            pin.source,
+            pin.qso_count,
+            pin.pin_id,
+        )
+    for callsign, count in counts.items():
+        if callsign in placed:
+            continue
+        grid, qth = grids.get(callsign, ("", ""))
+        center = maidenhead_center(grid)
+        if center is None:
+            continue
+        location = qth.strip() or grid.strip().upper()
+        placed[callsign] = QthPin(
+            callsign,
+            location,
+            center[0],
+            center[1],
+            "grid",
+            count,
+        )
+    return sorted(placed.values(), key=lambda pin: pin.callsign)
+
+
+def pins_with_overseas_qth(
+    pins: list[QthPin],
+    callsigns: list[tuple[str, int]],
+    places: dict[str, str],
+    cache: QthCache,
+    *,
+    geocode: Callable[[str], tuple[float, float] | None] | None = None,
+) -> list[QthPin]:
+    """Place an overseas station from its QSO QTH when HamQTH left no pin."""
+    counts: dict[str, int] = {}
+    for raw, count in callsigns:
+        callsign = _normalize_callsign(raw)
+        if callsign:
+            counts[callsign] = counts.get(callsign, 0) + int(count)
+    placed = {pin.callsign: pin for pin in pins}
+    for callsign, count in counts.items():
+        if is_japan_callsign(callsign):
+            continue
+        existing = placed.get(callsign)
+        if (
+            existing is not None
+            and existing.latitude is not None
+            and existing.longitude is not None
+            and existing.source in {"hamqth", "soumu"}
+        ):
+            continue
+        qth = str(places.get(callsign) or "").strip()
+        if not qth:
+            continue
+        coords = coordinates_for_overseas_qth(qth, cache=cache, geocode=geocode)
+        if coords is None:
+            continue
+        placed[callsign] = QthPin(
+            callsign,
+            qth,
+            coords[0],
+            coords[1],
+            "qso",
+            existing.qso_count if existing is not None else count,
+        )
+    return sorted(placed.values(), key=lambda pin: pin.callsign)
+
+
 def fill_missing_pin_coordinates(
     pins: list[QthPin],
     cache: QthCache,
@@ -581,7 +802,10 @@ def fill_missing_pin_coordinates(
     filled: list[QthPin] = []
     for pin in pins:
         if pin.location and (pin.latitude is None or pin.longitude is None):
-            coords = coordinates_for_qso_qth(pin.location, cache=cache)
+            if is_japan_callsign(pin.callsign):
+                coords = coordinates_for_qso_qth(pin.location, cache=cache)
+            else:
+                coords = coordinates_for_overseas_qth(pin.location, cache=cache)
             if coords is not None:
                 pin = QthPin(
                     pin.callsign,
@@ -604,6 +828,7 @@ def load_qth_pins(
     hamqth_lookup: Callable[[str], dict[str, Any]] | None = None,
     fetch_soumu: Callable[[str], str | None] = fetch_soumu_location,
     geocode: Callable[[str], tuple[float, float] | None] = geocode_gsi,
+    overseas_geocode: Callable[[str], tuple[float, float] | None] = geocode_overseas_qth,
     sleep: Callable[[float], None] = time.sleep,
     pause_seconds: float = 0.4,
     on_progress: Callable[[int, int, str], None] | None = None,
@@ -692,13 +917,25 @@ def load_qth_pins(
                     location = ""
 
         if location and latitude is None:
-            coords = coordinates_for_qso_qth(location)
-            if coords is None:
-                try:
-                    coords = geocode(location)
-                except Exception:
-                    coords = None
-                pause()
+            if is_japan_callsign(callsign):
+                coords = coordinates_for_qso_qth(location)
+                if coords is None:
+                    try:
+                        coords = geocode(location)
+                    except Exception:
+                        coords = None
+                    pause()
+            else:
+                coords = maidenhead_center(location)
+                if coords is None:
+                    coords = cache.get_place(location)
+                if coords is None:
+                    try:
+                        coords = overseas_geocode(location)
+                    except Exception:
+                        coords = None
+                if coords is not None:
+                    cache.put_place(location, coords[0], coords[1], now=now)
             if coords is not None:
                 latitude, longitude = coords
 
@@ -964,7 +1201,11 @@ def render_qth_map_html(pins: list[QthPin]) -> str:
         )
     items = []
     for pin in located:
-        source = "HamQTH" if pin.source == "hamqth" else "総務省"
+        source = {
+            "hamqth": "HamQTH",
+            "qso": "交信QTH",
+            "grid": "交信グリッド",
+        }.get(pin.source, "総務省")
         items.append(
             "<li><a href=\"{href}\" target=\"_blank\" rel=\"noopener\">{call}</a>"
             " — {place}（{source}、{count}件）</li>".format(

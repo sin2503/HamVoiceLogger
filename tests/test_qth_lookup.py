@@ -22,9 +22,13 @@ from qth_lookup import (
     load_google_maps_api_key,
     cached_qth_pins,
     fill_missing_pin_coordinates,
+    is_japan_callsign,
     load_qth_pins,
     maidenhead_center,
     merge_map_pins,
+    overseas_geocode_queries,
+    pins_with_log_grids,
+    pins_with_overseas_qth,
     place_from_hamqth,
     suffix_qth_pins,
     clear_range_script,
@@ -309,6 +313,90 @@ class CacheTests(unittest.TestCase):
             self.assertEqual([pin.callsign for pin in pins], ["JA1ABC"])
             self.assertEqual(pins[0].qso_count, 2)
             self.assertEqual(pending, 1)
+
+    def test_log_grid_places_a_station_hamqth_cannot_find(self) -> None:
+        pins = pins_with_log_grids(
+            [],
+            [("BG5JGG", 1), ("JA1ABC/P", 1)],
+            {"BG5JGG": ("OL79", "China")},
+        )
+        self.assertEqual([pin.callsign for pin in pins], ["BG5JGG"])
+        pin = pins[0]
+        self.assertEqual(pin.location, "China")
+        self.assertEqual(pin.source, "grid")
+        self.assertTrue(pin.found)
+        self.assertAlmostEqual(pin.latitude or 0, 29.5)
+        self.assertAlmostEqual(pin.longitude or 0, 115.0)
+        kept = pins_with_log_grids(
+            [QthPin("BG2EFX", "Daqing", 46.5625, 124.875, "hamqth", 1)],
+            [("BG2EFX", 1)],
+            {"BG2EFX": ("PN26", "Daqing")},
+        )
+        self.assertEqual(kept[0].source, "hamqth")
+        self.assertEqual(kept[0].latitude, 46.5625)
+
+    def test_japan_callsign_prefixes(self) -> None:
+        self.assertTrue(is_japan_callsign("JA1ABC"))
+        self.assertTrue(is_japan_callsign("jd1abc/p"))
+        self.assertTrue(is_japan_callsign("7K1ABC"))
+        self.assertTrue(is_japan_callsign("8J1RL"))
+        self.assertFalse(is_japan_callsign("BG5JGG"))
+        self.assertFalse(is_japan_callsign("HL3EFM"))
+        self.assertFalse(is_japan_callsign("JT1ABC"))
+        self.assertFalse(is_japan_callsign("UA0L"))
+
+    def test_overseas_query_prefers_the_city_name(self) -> None:
+        queries = overseas_geocode_queries(
+            "豊満区, 中華人民共和国 吉林省 吉林市"
+        )
+        self.assertEqual(queries[0], "吉林市")
+        self.assertIn("Jilin City", overseas_geocode_queries("Jilin City, China"))
+
+    def test_overseas_qth_places_a_station_hamqth_cannot_find(self) -> None:
+        seen: list[str] = []
+
+        def geocode(place: str) -> tuple[float, float] | None:
+            seen.append(place)
+            if place == "豊満区, 中華人民共和国 吉林省 吉林市":
+                return 43.835, 126.544
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = QthCache(Path(tmp) / "qth.sqlite3")
+            pins = pins_with_overseas_qth(
+                [],
+                [("BG5JGG", 1), ("JA1ABC", 1)],
+                {
+                    "BG5JGG": "豊満区, 中華人民共和国 吉林省 吉林市",
+                    "JA1ABC": "東京都豊島区",
+                },
+                cache,
+                geocode=geocode,
+            )
+            self.assertEqual([pin.callsign for pin in pins], ["BG5JGG"])
+            pin = pins[0]
+            self.assertEqual(pin.source, "qso")
+            self.assertEqual(pin.location, "豊満区, 中華人民共和国 吉林省 吉林市")
+            self.assertAlmostEqual(pin.latitude or 0, 43.835)
+            self.assertAlmostEqual(pin.longitude or 0, 126.544)
+            self.assertEqual(seen, ["豊満区, 中華人民共和国 吉林省 吉林市"])
+            again = pins_with_overseas_qth(
+                [],
+                [("BG5JGG", 1)],
+                {"BG5JGG": "豊満区, 中華人民共和国 吉林省 吉林市"},
+                cache,
+            )
+            self.assertAlmostEqual(again[0].latitude or 0, 43.835)
+            kept = pins_with_overseas_qth(
+                [QthPin("BG2EFX", "Daqing", 46.5625, 124.875, "hamqth", 1)],
+                [("BG2EFX", 1)],
+                {"BG2EFX": "somewhere else"},
+                cache,
+                geocode=geocode,
+            )
+            self.assertEqual(kept[0].source, "hamqth")
+            self.assertEqual(kept[0].latitude, 46.5625)
+            self.assertEqual(seen, ["豊満区, 中華人民共和国 吉林省 吉林市"])
 
     def test_expired_miss_is_looked_up_again(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

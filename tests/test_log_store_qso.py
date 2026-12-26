@@ -257,6 +257,39 @@ class LogStoreQsoTests(unittest.TestCase):
             self.assertEqual(mobile["callsign"], "JA1YAA/1")
             self.assertEqual(mobile["qth"], "東京都豊島区")
 
+    def test_list_base_grids_uses_the_newest_exact_callsign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LogStore(Path(tmp) / "logger.sqlite3")
+            store.add_completed_qso(
+                {
+                    "callsign": "BG5JGG",
+                    "started_at": "2024-01-01T00:00:00+00:00",
+                    "mode": "FT8",
+                    "gridsquare": "OL79",
+                    "qth": "China",
+                }
+            )
+            store.add_completed_qso(
+                {
+                    "callsign": "BG5JGG",
+                    "started_at": "2024-01-02T00:00:00+00:00",
+                    "mode": "FT8",
+                    "gridsquare": "PM95",
+                    "qth": "",
+                }
+            )
+            store.add_completed_qso(
+                {
+                    "callsign": "BG5JGG/P",
+                    "started_at": "2024-01-03T00:00:00+00:00",
+                    "mode": "FT8",
+                    "gridsquare": "QN00",
+                    "qth": "Portable",
+                }
+            )
+            self.assertEqual(store.list_base_grids(), {"BG5JGG": ("PM95", "")})
+            self.assertEqual(store.list_base_places(), {"BG5JGG": "China"})
+
     def test_list_suffix_qths_skips_blank_and_splits_places(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = LogStore(Path(tmp) / "logger.sqlite3")

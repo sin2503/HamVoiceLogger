@@ -775,6 +775,44 @@ class LogStore:
             for row in rows
         ]
 
+    def list_base_grids(self) -> dict[str, tuple[str, str]]:
+        """Newest grid and QTH for each exact base callsign."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, callsign, gridsquare, qth, started_at
+                   FROM qso_logs
+                   WHERE TRIM(callsign) != ''"""
+            ).fetchall()
+        found: dict[str, tuple[str, str]] = {}
+        for row in _rows_by_start_desc([dict(item) for item in rows]):
+            callsign = str(row.get("callsign") or "").strip().upper()
+            if not callsign or "/" in callsign or callsign in found:
+                continue
+            grid = str(row.get("gridsquare") or "").strip().upper()
+            if not grid:
+                continue
+            found[callsign] = (grid, str(row.get("qth") or "").strip())
+        return found
+
+    def list_base_places(self) -> dict[str, str]:
+        """Newest non-empty QTH for each exact base callsign."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, callsign, qth, started_at
+                   FROM qso_logs
+                   WHERE TRIM(callsign) != ''"""
+            ).fetchall()
+        found: dict[str, str] = {}
+        for row in _rows_by_start_desc([dict(item) for item in rows]):
+            callsign = str(row.get("callsign") or "").strip().upper()
+            if not callsign or "/" in callsign or callsign in found:
+                continue
+            qth = str(row.get("qth") or "").strip()
+            if not qth:
+                continue
+            found[callsign] = qth
+        return found
+
     def list_callsigns(self) -> list[tuple[str, int]]:
         """Return each logged callsign and how many QSO rows use it."""
         with self._connect() as connection:
